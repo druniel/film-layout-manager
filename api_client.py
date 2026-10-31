@@ -15,7 +15,7 @@ class ApiWorker(QThread):
         self.token = token
         self.homepage = homepage
         self.payload = payload
-        self.state = recovery_state or {"draft_id": None, "completed_sections": []}
+        self.state = recovery_state if recovery_state and recovery_state.get("api_url") == self.api_url and recovery_state.get("homepage") == self.homepage else {"draft_id": None, "completed_sections": [], "api_url": self.api_url, "homepage": self.homepage}
         
     def _make_request(self, method: str, endpoint: str, retry: bool = True, **kwargs):
         url = f"{self.api_url}{endpoint}"
@@ -123,7 +123,8 @@ class ApiWorker(QThread):
                     if len(plays_list) != len(set(plays_list)):
                         raise Exception(f"Kritická chyba: Do sekce '{section_name}' se snažíte odeslat duplicitní ID.")
                     update_payload = {"custom_names": custom_names_list, "landing_page": is_landing_page, "names": section_detail.get("names", []), "plays": plays_list}
-                    self._make_request("PUT", f"/admin/sections/{section['id']}", json = update_payload)
+                    update_section = self._make_request("PUT", f"/admin/sections/{section['id']}", json = update_payload)
+                    if update_section is None: return
                     self.state["completed_sections"].append(section_id)
                     
             verify_draft = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}")

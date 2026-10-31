@@ -137,6 +137,7 @@ class MainWindow(QMainWindow):
         if self.is_busy or self.current_region == new_region:
             return
         
+        self.recovery_state = None
         old_region = self.current_region
         self.current_region = new_region
         self._update_lang_buttons_style()
@@ -225,6 +226,7 @@ class MainWindow(QMainWindow):
         
     def reset_table(self):
         if self.is_busy: return
+        self.recovery_state = None
         self.current_layout = None
         self.phase1_layout = None
         self.region_layouts = {"cz": None, "sk": None}
@@ -379,6 +381,7 @@ class MainWindow(QMainWindow):
         self.statusBar().clearMessage()
         self.current_layout = layout_result
         if self.current_layout is None: return
+        self.recovery_state = None
         self.region_layouts[self.current_region] = copy.deepcopy(self.current_layout)
         if self.table_model:
             self.table_model.update_data(self.current_layout.result_table)
@@ -394,6 +397,7 @@ class MainWindow(QMainWindow):
     def _on_phase1_finished(self, layout_result): 
         self.statusBar().clearMessage()
         self.current_layout = layout_result
+        self.recovery_state = None
         self.phase1_layout = copy.deepcopy(self.current_layout)
         self.region_layouts[self.current_region] = copy.deepcopy(self.current_layout)
         other_region = "sk" if self.current_region == "cz" else "cz"
@@ -408,15 +412,17 @@ class MainWindow(QMainWindow):
             final_message += f" | Nezařazeno ({unassigned_count}): {titles}"
         self.statusBar().showMessage(final_message, 8000)
         
-    def _cleanup_worker(self): # Vrací UI zpět do normálu po doběhnutí jakéhokoliv vlákna
-        QApplication.restoreOverrideCursor()
-        self.set_ui_busy(False)
-        self.worker = None
+    def _cleanup_worker(self): # Vrací UI zpět do normálu po doběhnutí jakéhokoliv vlákna  
+        if self.sender() == self.worker:
+            QApplication.restoreOverrideCursor()
+            self.set_ui_busy(False)
+            self.worker = None
             
     def _on_load_finished(self, valid_films, category_rules, ignored_films): # Spustí se, až LoaderWorker přečte Excel
         self.statusBar().clearMessage()
         self.films = valid_films
         self.category_rules = category_rules
+        self.recovery_state = None
         self.current_layout = None
         self.phase1_layout = None
         self.region_layouts = {"cz": None, "sk": None}
