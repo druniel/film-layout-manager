@@ -1,6 +1,6 @@
 import time
 import requests
-from requests.exceptions import HTTPError, Timeout, RequestException
+from requests.exceptions import HTTPError, RequestException
 from PySide6.QtCore import QThread, Signal
 import json
 
@@ -54,8 +54,15 @@ class ApiWorker(QThread):
         
     def run(self):
         try:
+            for section_name, plays_list in self.payload.items():
+                if not all(isinstance(film_id, int) for film_id in plays_list):
+                    raise Exception(f"Kritická chyba: Do sekce '{section_name}' se snažíte odeslat nečíselné ID.")
+                if len(plays_list) != len(set(plays_list)):
+                    raise Exception(f"Kritická chyba: Do sekce '{section_name}' se snažíte odeslat duplicitní ID.")
+                
             country_map = {"cz": 60, "sk": 202}
             country_id = country_map.get(self.homepage, 60)
+            prepared_updates = []
             
             if not self.state["draft_id"]:
                 homepages_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
@@ -84,17 +91,26 @@ class ApiWorker(QThread):
                 draft_payload = {"country": country_id, "name": current_name, "template": current_id}
                 
                 try:
-                    draft_data = self._make_request("POST", "/admin/homepages", json = draft_payload)
+                    draft_data = self._make_request("POST", "/admin/homepages", retry = False, json = draft_payload)
                     if draft_data is None: return
-                except Timeout:
+                except Exception as e:
                     check_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
                     if check_data and check_data[0].get("draft"):
                         draft_data = self._make_request("GET", f"/admin/homepages/{check_data[0]['draft']['id']}")
                         if draft_data is None: return
                     else:
-                        raise Exception("Spojení při vytváření draftu vypršelo a draft nebyl nalezen. Zkuste to znovu.")
+                        raise Exception(f"Nepodařilo se vytvořit draft. Detail: {str(e)}")
+                    
                 self.state["draft_id"] = draft_data["id"]
             else:
+                homepages_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
+                if homepages_data is None: return
+                homepage_info = homepages_data[0]
+                if not homepage_info.get("draft"):
+                    raise Exception("Přerušený draft byl pravděpodobně smazán nebo publikován.")
+                if homepage_info["draft"]["id"] != self.state["draft_id"]:
+                    raise Exception("Na serveru byl mezitím vytvořen jiný draft. Nelze pokračovat.")
+                
                 draft_data = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}")
                 if draft_data is None: return
                 if draft_data.get("date_published_from") is not None:
@@ -118,28 +134,32 @@ class ApiWorker(QThread):
                             raise Exception(f"Validace selhala u sekce '{section_name}': Film s ID {film_id} neexistuje, nebo do této kategorie žánrově nepatří. Zkontrolujte zdrojový Excel.")
                     
                     custom_names_list = [{"id": i["play_id"], "name": custom_name} for i in section_detail.get("items", []) for custom_name in i.get("custom_names", []) if i["play_id"] in plays_list]
-                    if not all(isinstance(film_id, int) for film_id in plays_list):
-                        raise Exception(f"Kritická chyba: Do sekce '{section_name}' se snažíte odeslat nečíselné ID.")
-                    if len(plays_list) != len(set(plays_list)):
-                        raise Exception(f"Kritická chyba: Do sekce '{section_name}' se snažíte odeslat duplicitní ID.")
                     update_payload = {"custom_names": custom_names_list, "landing_page": is_landing_page, "names": section_detail.get("names", []), "plays": plays_list}
-                    update_section = self._make_request("PUT", f"/admin/sections/{section['id']}", json = update_payload)
-                    if update_section is None: return
-                    self.state["completed_sections"].append(section_id)
+                    prepared_updates.append((section_id, update_payload))
+            
+            for section_id, update_payload in prepared_updates:
+                update_section = self._make_request("PUT", f"/admin/sections/{section_id}", json = update_payload)
+                if update_section is None: return
+                self.state["completed_sections"].append(section_id)
                     
             verify_draft = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}")
             if verify_draft is None: return
             if verify_draft.get("date_published_from") is not None:
                 raise Exception("Kritická chyba: Draft byl publikován!")
             
-            for s in verify_draft.get("sections", []):
-                name = s.get("name")
-                if name in self.payload:
-                    uploaded_plays = [i["play_id"] for i in s.get("items", [])]
-                    if uploaded_plays != self.payload[name]:
-                        raise Exception(f"Ověření selhalo! Sekce '{name}' na serveru neodpovídá odeslaným datům.")
-                    if s.get("id") not in self.state["completed_sections"]:
-                        raise Exception(f"Kritická chyba: Sekce '{s.get('name')}' nebyla aktualizována.")
+            server_sections = {s.get("name"): s for s in verify_draft.get("sections", [])}
+            
+            for name, expected_plays in self.payload.items():
+                if name not in server_sections:
+                    raise Exception(f"Kritická chyba: Sekce '{name}' na serveru neexistuje.")
+                
+                actual_section = server_sections[name]
+                uploaded_plays = [i["play_id"] for i in actual_section.get("items", [])]
+                
+                if uploaded_plays != expected_plays:
+                    raise Exception(f"Ověření selhalo! Sekce '{name}' na severu se neshoduje s odeslanými daty.")
+                if actual_section.get("id") not in self.state["completed_sections"]:
+                    raise Exception(f"Kritická chyba: Sekce '{name}' nebyla aktualizována.")
             
             self.success.emit(f"Úspěšně aktualizováno.")
             

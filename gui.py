@@ -547,12 +547,24 @@ class MainWindow(QMainWindow):
                         if f_title_lower in [target_1, target_2, target_3, target_4]:
                             replacement = f
                             break
-                            
+                        
+                    success = False
                     if replacement:
-                        new_layout.id_table[r_idx][c_idx] = replacement.id
-                        new_layout.result_table[r_idx][c_idx] = replacement.title
-                        new_layout.used_films.add(replacement.id)
-                    else:
+                        cat_name = self.category_rules[c_idx].name
+                        if cat_name in replacement.categories:
+                            existing_cols = []
+                            for r_check in range(len(new_layout.id_table)):
+                                for c_check in range(len(new_layout.id_table[r_check])):
+                                    if new_layout.id_table[r_check][c_check] == replacement.id:
+                                        existing_cols.append(c_check)
+                                    
+                            if len(existing_cols) < 2 and not any(abs(c_idx - col) < 4 for col in existing_cols):
+                                new_layout.id_table[r_idx][c_idx] = replacement.id
+                                new_layout.result_table[r_idx][c_idx] = replacement.title
+                                new_layout.used_films.add(replacement.id)
+                                success = True
+                                
+                    if not success:
                         new_layout.id_table[r_idx][c_idx] = None
                         new_layout.result_table[r_idx][c_idx] = ""
                         cat_name = self.category_rules[c_idx].name
