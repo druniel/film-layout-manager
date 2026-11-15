@@ -5,8 +5,8 @@ import math
 
 def get_movie_categories(row, categories, excel_row, display_title, ignored_films) -> tuple[str, ...] | None:
     valid_cats = []
-    truthy = {"true", "1", "ano", "yes", "x", "y"}
-    falsy = {"false", "0", "ne", "no", "nan", "", "none", "n"}
+    truthy = {"true", "1", "1.0", "ano", "yes", "x", "y"}
+    falsy = {"false", "0", "0.0", "ne", "no", "nan", "", "none", "n"}
     
     for cat in categories:
         val = str(row[cat]).strip().lower() #pandas row vidí kromě samotného řádku i hlavičky, takže se dá použít jméno kategorie
@@ -24,14 +24,14 @@ def get_all_category_names(df) -> list[str]: #vrátí hlavičku pokud není ozna
 def parse_region(val) -> tuple[str, ...]:
     cleaned_val = str(val).strip().lower()
     
-    if pd.isna(val) or not cleaned_val or cleaned_val == "nan" or ("cz" in cleaned_val and "sk" in cleaned_val):
+    if pd.isna(val) or not cleaned_val or cleaned_val == "nan" or cleaned_val in ["cz+sk", "cz/sk", "cz, sk", "cz,sk", "sk+cz", "sk/cz", "sk, cz", "sk,cz"]:
         return ("cz", "sk")
-    if "cz" in cleaned_val:
+    if "cz" == cleaned_val:
         return ("cz",)
-    elif "sk" in cleaned_val:
+    elif "sk" == cleaned_val:
         return ("sk",)
     else:
-        return ("cz", "sk")
+        raise ValueError(f"Neplatná hodnota '{val}' ve sloupci 'Dostupnost'. Očekává se 'cz', 'sk', 'cz, sk' nebo prázdná hodnota.")
 
 def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule], list[str]]:
     ignored_films = []
@@ -92,7 +92,12 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
             continue
         
         priority = int(raw_priority)
-        film_region = parse_region(row["Dostupnost"])
+        
+        try:
+            film_region = parse_region(row["Dostupnost"])
+        except ValueError as e:
+            ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - {str(e)}")
+            continue
         
         film_cats = get_movie_categories(row, categories, excel_row, raw_title, ignored_films)
         if film_cats is None:

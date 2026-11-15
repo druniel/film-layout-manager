@@ -69,7 +69,11 @@ APP_DIR = Path(os.environ.get('LOCALAPPDATA', Path.home())) / "Filmana"
 AUTH_FILE = APP_DIR / ".filmana_auth"
 
 def save_credentials(api_url: str, token: str):
-    APP_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        return False
+    
     data_dict = {"format_version": 1, "api_url": api_url, "token": token}
     temp_file = None
     
@@ -79,9 +83,11 @@ def save_credentials(api_url: str, token: str):
         with open(temp_file, "wb") as f:
             f.write(encrypted_bytes)
         temp_file.replace(AUTH_FILE)
+        return True
     except Exception as e:
         if temp_file and temp_file.exists():
             temp_file.unlink()
+        return False
 
 def load_credentials() -> dict:
     if not AUTH_FILE.exists():

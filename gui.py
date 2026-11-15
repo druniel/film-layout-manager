@@ -451,7 +451,9 @@ class MainWindow(QMainWindow):
         self.recovery_state = None
         self.statusBar().clearMessage()
         if self.current_api_url and self.current_token:
-            save_credentials(self.current_api_url, self.current_token)
+            saving = save_credentials(self.current_api_url, self.current_token)
+            if not saving:
+               message += "\n\nUpozornění: Nepodařilo se uložit přihlašovací údaje." 
         QMessageBox.information(self, "Hotovo", message)
         
     def _on_token_expired(self):

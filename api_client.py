@@ -124,9 +124,22 @@ class ApiWorker(QThread):
                 if section_name in self.payload and section_id not in self.state["completed_sections"]:
                     section_detail = self._make_request("GET", f"/admin/sections/{section_id}")
                     if section_detail is None: return
-                    hints_data = self._make_request("GET", f"/admin/sections/{section_id}/hints?limit=10000")
-                    if hints_data is None: return
-                    valid_ids = {item["id"] for item in hints_data}
+                    valid_ids = set()
+                    limit = 100
+                    offset = 0
+                    while True:
+                        hints_data = self._make_request("GET", f"/admin/sections/{section_id}/hints?limit={limit}&offset={offset}")
+                        if hints_data is None: return
+                        if not hints_data:
+                            break
+                        
+                        valid_ids.update({item["id"] for item in hints_data})
+                        
+                        if len(hints_data) < limit:
+                            break
+                        
+                        offset += limit
+                        
                     plays_list = self.payload[section_name]
                     
                     for film_id in plays_list:
