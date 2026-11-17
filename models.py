@@ -7,9 +7,13 @@ class FilmTableModel(QAbstractTableModel): # PŘEKLADATEL propojující surová 
         self._headers = headers
         
     def rowCount(self, parent = None):
+        if parent and parent.isValid():
+            return 0
         return len(self._data)
     
     def columnCount(self,parent = None):
+        if parent and parent.isValid():
+            return 0
         return len(self._headers)
     
     def data(self, index, role: int = Qt.ItemDataRole.DisplayRole): # při volání funkce bez specifikování toho, co chci, automaticky předpokládá, že chci displayrole; tuhle metodu volá gui a ptá se na každou buňku co a jak vykreslit; index je objekt nesoucí mimojiné souřadnice a role je číslo konkrétního dotazu

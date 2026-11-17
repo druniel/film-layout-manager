@@ -3,10 +3,11 @@ from PySide6.QtCore import Qt, QSize, QItemSelectionModel, QThread
 from PySide6.QtGui import QShortcut, QKeySequence
 import qtawesome as qta
 import copy
+import json
 import unicodedata
 import data_types as dt
 from ui_main import Ui_MainWindow
-from security import save_credentials, load_credentials
+from security import save_credentials, load_credentials, APP_DIR
 from workers import LoaderWorker, BuilderWorker
 from models import FilmTableModel
 from api_client import ApiWorker
@@ -38,13 +39,20 @@ class CMSDialog(QDialog):
         layout.addWidget(self.btn_submit)
         
     def validate_and_submit(self):
-        if not self.api_url.text().strip() or not self.input_token.text().strip():
+        url = self.api_url.text().strip().lower()
+        if not url or not self.input_token.text().strip():
             QMessageBox.warning(self, "Chyba", "Chybí URL API nebo Access token.")
+            return
+        if not url.startswith("http"):
+            QMessageBox.warning(self, "Chyba", "URL API musí začínat 'http' nebo 'https'.")
+            return
+        if url.startswith("http://") and not "localhost" in url and not "127.0.0.1" in url:
+            QMessageBox.warning(self, "Chyba", "URL API musí být zabezpečená (https).")
             return
         self.accept()
         
     def get_data(self):
-        return self.api_url.text(), self.input_token.text()
+        return self.api_url.text().strip().rstrip("/"), self.input_token.text().strip()
         
 class MainWindow(QMainWindow):
     STYLE_COLLAPSED = """
@@ -93,6 +101,16 @@ class MainWindow(QMainWindow):
         self.current_token = None
         self.current_region = "cz"
         self.recovery_state = None
+        self.save_warning = ""
+        recovery_file = APP_DIR / "recovery_state.json"
+        
+        if recovery_file.exists():
+            try:
+                with open(recovery_file, "r", encoding="utf-8") as f:
+                    self.recovery_state = json.load(f)
+            except Exception:
+                pass
+            
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self) # načte design z ui_main.py
         self.setWindowTitle("Filmana - generátor rozvržení filmů")
@@ -136,7 +154,7 @@ class MainWindow(QMainWindow):
     def switch_region(self, new_region):
         if self.is_busy or self.current_region == new_region:
             return
-        
+        self.ui.search_field.clear()
         self.recovery_state = None
         old_region = self.current_region
         self.current_region = new_region
@@ -226,6 +244,7 @@ class MainWindow(QMainWindow):
         
     def reset_table(self):
         if self.is_busy: return
+        self.ui.search_field.clear()
         self.recovery_state = None
         self.current_layout = None
         self.phase1_layout = None
@@ -253,10 +272,11 @@ class MainWindow(QMainWindow):
         
         dialog = CMSDialog(self)
         if dialog.exec():
-            api_url, token = dialog.get_data()
-            self.current_api_url = api_url
-            self.current_token = token
-            
+            self.current_api_url, self.current_token = dialog.get_data()
+            if self.current_api_url and self.current_token:
+                if not save_credentials(self.current_api_url, self.current_token):
+                    self.save_warning = "\n\n(Poznámka: Přístupové údaje se nepodařilo uložit na disk.)"
+                    
             payload = {}
             for col_index in selected_indices:
                 category_name = self.category_rules[col_index].name
@@ -269,17 +289,19 @@ class MainWindow(QMainWindow):
             
             self.statusBar().showMessage(f"Připojuji se k API a odesílám {len(selected_indices)} sekcí...", 5000)
             self.set_ui_busy(True)
-            self.worker = ApiWorker(api_url, token, self.current_region, payload, self.recovery_state)
+            self.worker = ApiWorker(self.current_api_url, self.current_token, self.current_region, payload, self.recovery_state)
             self.worker.success.connect(self._on_api_success)
             self.worker.error.connect(self._on_worker_error)
             self.worker.token_expired.connect(self._on_token_expired)
             self.worker.finished.connect(self._cleanup_worker)
             self.worker.finished.connect(self.worker.deleteLater)
             self.worker.start()
+        else:
+            return
             
     def search_film(self): 
         if not self.table_model: return
-        text = self.ui.search_field.text()
+        text = self.ui.search_field.text().strip()
         
         if not text:
             self.ui.tableView.clearSelection()
@@ -289,7 +311,7 @@ class MainWindow(QMainWindow):
         def strip_accents(s):
             return "".join(c for c in unicodedata.normalize("NFD", str(s)) if unicodedata.category(c) != "Mn")
             
-        search_query = strip_accents(text.lower().strip())
+        search_query = strip_accents(text.lower())
         found = False
         self.ui.tableView.clearSelection()
             
@@ -379,6 +401,7 @@ class MainWindow(QMainWindow):
             
     def _on_phase2_finished(self, layout_result):
         self.statusBar().clearMessage()
+        self.ui.search_field.clear()
         self.current_layout = layout_result
         if self.current_layout is None: return
         self.recovery_state = None
@@ -390,12 +413,24 @@ class MainWindow(QMainWindow):
     def _on_worker_error(self, error_msg, state = None):
         self.recovery_state = state
         self.statusBar().clearMessage()
+        
+        if state:
+            with open(APP_DIR / "recovery_state.json", "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=4)
+            draft_id = state.get("draft_id")
+            draft_text = f"Draft ID {draft_id} je již vytvořen." if draft_id else "Draft zatím nebyl vytvořen."
+            done_count = len(state.get("completed_sections", []))
+            error_msg += f"\n\n--- STAV PŘENOSU ---\n{draft_text}\nHotových sekcí: {done_count}\n\nMůžete bezpečně kliknout na 'Odeslat' znovu, aplikace naváže tam, kde skončila."
+        if hasattr(self, "save_warning") and self.save_warning:
+            error_msg += self.save_warning
+            self.save_warning = ""
         QMessageBox.critical(self, "Chyba", error_msg)
         self.set_ui_busy(False)
         self.statusBar().showMessage("Operace selhala.", 5000)
         
     def _on_phase1_finished(self, layout_result): 
         self.statusBar().clearMessage()
+        self.ui.search_field.clear()
         self.current_layout = layout_result
         self.recovery_state = None
         self.phase1_layout = copy.deepcopy(self.current_layout)
@@ -420,6 +455,7 @@ class MainWindow(QMainWindow):
             
     def _on_load_finished(self, valid_films, category_rules, ignored_films): # Spustí se, až LoaderWorker přečte Excel
         self.statusBar().clearMessage()
+        self.ui.search_field.clear()
         self.films = valid_films
         self.category_rules = category_rules
         self.recovery_state = None
@@ -450,16 +486,18 @@ class MainWindow(QMainWindow):
     def _on_api_success(self, message):
         self.recovery_state = None
         self.statusBar().clearMessage()
-        if self.current_api_url and self.current_token:
-            saving = save_credentials(self.current_api_url, self.current_token)
-            if not saving:
-               message += "\n\nUpozornění: Nepodařilo se uložit přihlašovací údaje." 
+        recovery_file = APP_DIR / "recovery_state.json"
+        if recovery_file.exists():
+            recovery_file.unlink()
+        if hasattr(self, "save_warning") and self.save_warning:
+            message += self.save_warning
+            self.save_warning = ""
         QMessageBox.information(self, "Hotovo", message)
         
     def _on_token_expired(self):
-        self.recovery_state = None
         self.statusBar().clearMessage()
         self.set_ui_busy(False)
+        self.current_token = None
         QMessageBox.warning(self, "Token vypršel", "Access token vypršel, zadejte nový.")
         self.send_to_cms()
             

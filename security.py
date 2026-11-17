@@ -4,6 +4,9 @@ import json
 import os
 from pathlib import Path
 
+APP_DIR = Path(os.environ.get('LOCALAPPDATA', Path.home())) / "Filmana"
+AUTH_FILE = APP_DIR / ".filmana_auth"
+
 class DATA_BLOB(ctypes.Structure):
     _fields_ = [
         ("cbData", wintypes.DWORD),
@@ -65,9 +68,6 @@ def decrypt_data(encrypted_bytes: bytes) -> dict:
     else:
         raise Exception("Dešifrování selhalo.")
 
-APP_DIR = Path(os.environ.get('LOCALAPPDATA', Path.home())) / "Filmana"
-AUTH_FILE = APP_DIR / ".filmana_auth"
-
 def save_credentials(api_url: str, token: str):
     try:
         APP_DIR.mkdir(parents=True, exist_ok=True)
@@ -96,6 +96,10 @@ def load_credentials() -> dict:
     try:
         with open(AUTH_FILE, "rb") as f:
             encrypted_bytes = f.read()
-        return decrypt_data(encrypted_bytes)
+        data = decrypt_data(encrypted_bytes)
+        if isinstance(data, dict) and isinstance(data.get("api_url"), str) and isinstance(data.get("token"), str) and data.get("format_version") == 1:
+            return data
+        else:
+            return {}
     except Exception as e:
         return {}

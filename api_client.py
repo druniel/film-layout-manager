@@ -40,6 +40,11 @@ class ApiWorker(QThread):
                     return None
                 elif status == 403:
                     raise Exception("Chyba oprávnění: Nemáte přístup k této akci.")
+                elif status == 429:
+                    retry_time = int(e.response.headers.get("Retry-After", 5))
+                    last_error = e
+                    time.sleep(retry_time)
+                    continue
                 elif status >= 500:
                     last_error = e
                 else:
@@ -101,7 +106,19 @@ class ApiWorker(QThread):
                     else:
                         raise Exception(f"Nepodařilo se vytvořit draft. Detail: {str(e)}")
                     
-                self.state["draft_id"] = draft_data["id"]
+                new_draft_id = draft_data["id"]
+                verify_hp_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
+                if verify_hp_data is None: return
+                v_hp = verify_hp_data[0]
+                
+                if not v_hp.get("draft") or v_hp["draft"]["id"] != new_draft_id:
+                    raise Exception("Chyba vazby: Nový draft se nepropsal jako aktivní draft dané homepage.")
+                if v_hp["current"]["id"] != current_id:
+                    raise Exception("Chyba vazby: Během tvorby draftu se změnila aktuální produkční verze.")
+                if v_hp["draft"].get("date_published_from") is not None:
+                    raise Exception("Chyba vazby: Nový draft byl mezitím publikován.")
+                
+                self.state["draft_id"] = new_draft_id
             else:
                 homepages_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
                 if homepages_data is None: return
@@ -124,6 +141,8 @@ class ApiWorker(QThread):
                 if section_name in self.payload and section_id not in self.state["completed_sections"]:
                     section_detail = self._make_request("GET", f"/admin/sections/{section_id}")
                     if section_detail is None: return
+                    if section_detail.get("homepage") != self.state["draft_id"]:
+                        raise Exception(f"Kritická chyba integrity: Sekce '{section_name}' (ID {section_id}) nepatří k našemu draftu (ID {self.state['draft_id']}).")
                     valid_ids = set()
                     limit = 100
                     offset = 0
@@ -174,7 +193,7 @@ class ApiWorker(QThread):
                 if actual_section.get("id") not in self.state["completed_sections"]:
                     raise Exception(f"Kritická chyba: Sekce '{name}' nebyla aktualizována.")
             
-            self.success.emit(f"Úspěšně aktualizováno.")
+            self.success.emit(f"Data pro zemi {self.homepage.upper()} byla úspěšně odeslána!\n\nDraft ID: {self.state['draft_id']}\n\nDraft nyní čeká v CMS. Zkontrolujte změny a ručně jej publikujte.")
             
         except Exception as e:
             self.error.emit(str(e), self.state)
