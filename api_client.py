@@ -2,7 +2,6 @@ import time
 import requests
 from requests.exceptions import HTTPError, RequestException
 from PySide6.QtCore import QThread, Signal
-import json
 
 class ApiWorker(QThread):
     success = Signal(str)
@@ -15,7 +14,7 @@ class ApiWorker(QThread):
         self.token = token
         self.homepage = homepage
         self.payload = payload
-        self.state = recovery_state if recovery_state and recovery_state.get("api_url") == self.api_url and recovery_state.get("homepage") == self.homepage else {"draft_id": None, "completed_sections": [], "api_url": self.api_url, "homepage": self.homepage}
+        self.state = recovery_state if recovery_state and recovery_state.get("api_url") == self.api_url and recovery_state.get("homepage") == self.homepage else {"draft_id": None, "completed_sections": [], "api_url": self.api_url, "homepage": self.homepage} # pokud appka předtím spadla a uživatel teď chce poslat data na stejnou homepage, tak se načte minulý stav - draft id a to co se už stihlo odeslat, jinak se vytvoří nový prázdný stav
         
     def _make_request(self, method: str, endpoint: str, retry: bool = True, **kwargs):
         url = f"{self.api_url}{endpoint}"
@@ -69,7 +68,7 @@ class ApiWorker(QThread):
             country_id = country_map.get(self.homepage, 60)
             prepared_updates = []
             
-            if not self.state["draft_id"]:
+            if not self.state["draft_id"]: # začíná tvořit nový draft
                 homepages_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
                 if homepages_data is None: return
                 if not homepages_data:
@@ -86,19 +85,19 @@ class ApiWorker(QThread):
                 if current_detail is None: return
                 server_section_names = [s.get("name") for s in current_detail.get("sections", [])]
             
-                for cat_name in self.payload.keys():
+                for cat_name in self.payload.keys(): # Ověří, že všechny kategorie z aplikace fyzicky existují v redakčním systému
                     occurrences = server_section_names.count(cat_name)
                     if occurrences == 0:
                         raise Exception(f"Kategorie '{cat_name}' na aktuální homepage neexistuje.")
                     elif occurrences > 1:
                         raise Exception(f"Kategorie '{cat_name}' se na homepage vyskytuje vícekrát ({occurrences}x). Mapování není jednoznačné.")
             
-                draft_payload = {"country": country_id, "name": current_name, "template": current_id}
+                draft_payload = {"country": country_id, "name": current_name, "template": current_id} # základ pro draft
                 
-                try:
-                    draft_data = self._make_request("POST", "/admin/homepages", retry = False, json = draft_payload)
+                try: 
+                    draft_data = self._make_request("POST", "/admin/homepages", retry = False, json = draft_payload) # požadavek na vytvoření draftu, neopakuje se při chybě, aby se nevytvořilo draftů víc
                     if draft_data is None: return
-                except Exception as e:
+                except Exception as e: # Pokud vytvoření selhalo, zkusíme zjistit, jestli se draft náhodou nevytvořil (např. chyba spojení při přijímání odpovědi)
                     check_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
                     if check_data and check_data[0].get("draft"):
                         draft_data = self._make_request("GET", f"/admin/homepages/{check_data[0]['draft']['id']}")
@@ -118,8 +117,8 @@ class ApiWorker(QThread):
                 if v_hp["draft"].get("date_published_from") is not None:
                     raise Exception("Chyba vazby: Nový draft byl mezitím publikován.")
                 
-                self.state["draft_id"] = new_draft_id
-            else:
+                self.state["draft_id"] = new_draft_id # Uloží ID draftu do paměti (pro případ pádu aplikace)
+            else: # Draft už existuje (aplikace dříve spadla a teď se obnovuje)
                 homepages_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
                 if homepages_data is None: return
                 homepage_info = homepages_data[0]
@@ -128,25 +127,25 @@ class ApiWorker(QThread):
                 if homepage_info["draft"]["id"] != self.state["draft_id"]:
                     raise Exception("Na serveru byl mezitím vytvořen jiný draft. Nelze pokračovat.")
                 
-                draft_data = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}")
+                draft_data = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}") # Stáhne data rozpracovaného draftu
                 if draft_data is None: return
                 if draft_data.get("date_published_from") is not None:
                     raise Exception("Přerušený draft již byl mezitím publikován. Nelze pokračovat.")
             
-            for section in draft_data.get("sections", []):
+            for section in draft_data.get("sections", []): # příprava dat pro aktualizaci sekcí, provádí se u nového i navazovaného draftu
                 section_name = section.get("name")
                 section_id = section.get("id")
                 is_landing_page = section.get("landing_page", False)
                 
-                if section_name in self.payload and section_id not in self.state["completed_sections"]:
+                if section_name in self.payload and section_id not in self.state["completed_sections"]: # Řeší jen sekce v payloadu, a ty, které ještě nebyly úspěšně odeslány
                     section_detail = self._make_request("GET", f"/admin/sections/{section_id}")
                     if section_detail is None: return
                     if section_detail.get("homepage") != self.state["draft_id"]:
                         raise Exception(f"Kritická chyba integrity: Sekce '{section_name}' (ID {section_id}) nepatří k našemu draftu (ID {self.state['draft_id']}).")
-                    valid_ids = set()
+                    valid_ids = set() 
                     limit = 100
                     offset = 0
-                    while True:
+                    while True: # stáhne povolené filmy pro danou sekci, max 100 položek naráz
                         hints_data = self._make_request("GET", f"/admin/sections/{section_id}/hints?limit={limit}&offset={offset}")
                         if hints_data is None: return
                         if not hints_data:
@@ -154,34 +153,34 @@ class ApiWorker(QThread):
                         
                         valid_ids.update({item["id"] for item in hints_data})
                         
-                        if len(hints_data) < limit:
+                        if len(hints_data) < limit: # pokud se vrátilo míň než 100 položek, je to konec
                             break
                         
                         offset += limit
                         
                     plays_list = self.payload[section_name]
                     
-                    for film_id in plays_list:
+                    for film_id in plays_list: # Zkontroluje, že každý film, který chceme odeslat, redakční systém v této sekci dovolí
                         if film_id not in valid_ids:
                             raise Exception(f"Validace selhala u sekce '{section_name}': Film s ID {film_id} neexistuje, nebo do této kategorie žánrově nepatří. Zkontrolujte zdrojový Excel.")
                     
-                    custom_names_list = [{"id": i["play_id"], "name": custom_name} for i in section_detail.get("items", []) for custom_name in i.get("custom_names", []) if i["play_id"] in plays_list]
-                    update_payload = {"custom_names": custom_names_list, "landing_page": is_landing_page, "names": section_detail.get("names", []), "plays": plays_list}
+                    custom_names_list = [{"id": i["play_id"], "name": custom_name} for i in section_detail.get("items", []) for custom_name in i.get("custom_names", []) if i["play_id"] in plays_list] # Zachová existující "custom_names" (vlastní popisky filmů)
+                    update_payload = {"custom_names": custom_names_list, "landing_page": is_landing_page, "names": section_detail.get("names", []), "plays": plays_list} # data co půjdou na server
                     prepared_updates.append((section_id, update_payload))
             
-            for section_id, update_payload in prepared_updates:
+            for section_id, update_payload in prepared_updates: # odesílání na server
                 update_section = self._make_request("PUT", f"/admin/sections/{section_id}", json = update_payload)
                 if update_section is None: return
                 self.state["completed_sections"].append(section_id)
                     
-            verify_draft = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}")
+            verify_draft = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}") # stahuje data ze serveru pro zpětnou kontrolu
             if verify_draft is None: return
             if verify_draft.get("date_published_from") is not None:
                 raise Exception("Kritická chyba: Draft byl publikován!")
             
             server_sections = {s.get("name"): s for s in verify_draft.get("sections", [])}
             
-            for name, expected_plays in self.payload.items():
+            for name, expected_plays in self.payload.items(): # kontrola že data na serveru = odeslaná data
                 if name not in server_sections:
                     raise Exception(f"Kritická chyba: Sekce '{name}' na serveru neexistuje.")
                 

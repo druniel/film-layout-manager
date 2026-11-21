@@ -41,7 +41,6 @@ def encrypt_data(data_dict: dict) -> bytes:
     else:
         raise Exception("Šifrování dat selhalo.")
 
-
 crypt32.CryptUnprotectData.argtypes = [
     ctypes.POINTER(DATA_BLOB),
     ctypes.POINTER(wintypes.LPWSTR),

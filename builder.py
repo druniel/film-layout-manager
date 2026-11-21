@@ -137,7 +137,7 @@ def refill_empty_slots(layout: dt.LayoutResult, films: list[dt.Film], category_r
     shuffled_films = list(eligible_films)
     random.shuffle(shuffled_films)
     remaining_caps = {rule.name: rule.capacity - layout.category_counts.get(rule.name, 0) for rule in category_rules}
-    G = _build_flow_graph(shuffled_films, category_rules, remaining_caps, film_to_col, spacing=MIN_SPACING)
+    G = _build_flow_graph(shuffled_films, category_rules, remaining_caps, film_to_col, spacing = MIN_SPACING)
     
     try:
         flow_dict = nx.min_cost_flow(G)

@@ -1,16 +1,18 @@
-from PySide6.QtWidgets import QMainWindow, QMessageBox, QFileDialog, QHeaderView, QApplication, QCheckBox, QDialog, QVBoxLayout, QFormLayout, QPushButton, QLineEdit
+from PySide6.QtWidgets import QMainWindow, QMessageBox, QFileDialog, QHeaderView, QApplication, QCheckBox, QDialog, QVBoxLayout, QFormLayout, QPushButton, QLineEdit, QProgressDialog
 from PySide6.QtCore import Qt, QSize, QItemSelectionModel, QThread
 from PySide6.QtGui import QShortcut, QKeySequence
 import qtawesome as qta
 import copy
 import json
 import unicodedata
+import subprocess
 import data_types as dt
 from ui_main import Ui_MainWindow
 from security import save_credentials, load_credentials, APP_DIR
 from workers import LoaderWorker, BuilderWorker
 from models import FilmTableModel
-from api_client import ApiWorker
+from config import CURRENT_APP_VERSION, GITHUB_OWNER, GITHUB_REPO
+from updater import UpdateCheckerWorker, UpdateDownloadWorker
         
 class CMSDialog(QDialog):
     def __init__(self, parent = None):
@@ -41,7 +43,7 @@ class CMSDialog(QDialog):
     def validate_and_submit(self):
         url = self.api_url.text().strip().lower()
         if not url or not self.input_token.text().strip():
-            QMessageBox.warning(self, "Chyba", "Chybí URL API nebo Access token.")
+            QMessageBox.warning(self, "Chyba", "Chybí URL nebo Access token.")
             return
         if not url.startswith("http"):
             QMessageBox.warning(self, "Chyba", "URL API musí začínat 'http' nebo 'https'.")
@@ -101,16 +103,22 @@ class MainWindow(QMainWindow):
         self.current_token = None
         self.current_region = "cz"
         self.recovery_state = None
+        self.download_worker = None
+        self.progress_dialog = None
         self.save_warning = ""
-        recovery_file = APP_DIR / "recovery_state.json"
+        recovery_file = APP_DIR / "recovery_state.json" 
         
-        if recovery_file.exists():
+        if recovery_file.exists(): # Kontrola, zda předchozí odesílání neselhalo a neexistuje záloha rozpracovaného stavu
             try:
                 with open(recovery_file, "r", encoding="utf-8") as f:
                     self.recovery_state = json.load(f)
             except Exception:
                 pass
-            
+        
+        self.update_worker = UpdateCheckerWorker(CURRENT_APP_VERSION, GITHUB_OWNER, GITHUB_REPO)
+        self.update_worker.update_available.connect(self._on_update_available)
+        self.update_worker.start()
+        self.update_worker.finished.connect(self.update_worker.deleteLater)
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self) # načte design z ui_main.py
         self.setWindowTitle("Filmana - generátor rozvržení filmů")
@@ -162,27 +170,25 @@ class MainWindow(QMainWindow):
         self.ui.btn_lang_collapsed.setText(new_region.upper())
         self.statusBar().showMessage(f"Přepnuto na homepage: {new_region.upper()}", 5000)
         
-        if self.current_layout:
+        if self.current_layout: # Uloží současnou tabulku do paměti pod starým regionem
             self.region_layouts[old_region] = copy.deepcopy(self.current_layout)
             
-        if self.region_layouts.get(new_region): # pokud už existuje tabulka regionu kam se přepíná
+        if self.region_layouts.get(new_region): # pokud už existuje tabulka regionu kam se přepíná, tak si jen natáhne to už vygenerovaný rozvržení
             self.current_layout = copy.deepcopy(self.region_layouts[new_region])
-            self.phase1_layout = copy.deepcopy(self.current_layout)
-            
-            if self.table_model and self.current_layout:
-                self.table_model.update_data(self.current_layout.result_table)
-            self.statusBar().showMessage(f"Obnoveno předchozí rozvržení pro {new_region.upper()}.", 5000)
-            return
-        
-        if self.films and self.category_rules and self.region_layouts.get(old_region): # pokud se tabulka regionu kam se přepíná teprve musí vytvořit
+            status_msg = f"Obnoveno předchozí rozvržení pro {new_region.upper()}."
+        elif self.films and self.category_rules and self.region_layouts.get(old_region): # pokud tabulka neexistuje, tak se snaží najít ty samé filmy v tom druhém jazyku, což je potřeba, pokud ten samý film musí být z nějakého důvodu zveřejněný zvlášť pro cz a sk
             valid_films = [f for f in self.films if new_region in f.region]
             self.current_layout = self._smart_swap_layout(self.region_layouts[old_region], valid_films, new_region)
-            self.phase1_layout = copy.deepcopy(self.current_layout)
             self.region_layouts[new_region] = copy.deepcopy(self.current_layout)
-            
-            if self.table_model and self.current_layout:
-                self.table_model.update_data(self.current_layout.result_table)
-            self.statusBar().showMessage(f"Tabulka byla úspěšně upravena pro {new_region.upper()}.", 5000)
+            status_msg = f"Tabulka byla úspěšně upravena pro {new_region.upper()}."
+        else: # není co zobrazit
+            return  
+          
+        self.phase1_layout = copy.deepcopy(self.current_layout)
+               
+        if self.table_model and self.current_layout:
+            self.table_model.update_data(self.current_layout.result_table)
+        self.statusBar().showMessage(status_msg, 5000)
             
     def toggle_menu(self):
         self.is_menu_expanded = not self.is_menu_expanded
@@ -211,7 +217,7 @@ class MainWindow(QMainWindow):
         for cb in self.column_checkboxes:
             cb.setChecked(False)
         
-        valid_films = [f for f in self.films if self.current_region in f.region]
+        valid_films = [f for f in self.films if self.current_region in f.region] # Filtruje filmy povolené pro aktuální region
         self.statusBar().showMessage("Algoritmus hledá optimální unikátní rozvržení...")
         self.set_ui_busy(True)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -222,7 +228,7 @@ class MainWindow(QMainWindow):
         self.worker.finished.connect(self.worker.deleteLater)
         self.worker.start()
         
-    def fill_from_rebuffer(self, custom_backup = None):
+    def fill_from_rebuffer(self):
         if self.is_busy: return
         backup_to_use = self.current_layout if self.current_layout else self.phase1_layout
         
@@ -242,7 +248,7 @@ class MainWindow(QMainWindow):
         self.worker.finished.connect(self.worker.deleteLater)
         self.worker.start()
         
-    def reset_table(self):
+    def reset_table(self): # vymaže data v tabulce i v paměti
         if self.is_busy: return
         self.ui.search_field.clear()
         self.recovery_state = None
@@ -265,7 +271,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Chyba", "Nejprve musíte vygenerovat rozvržení.")
             return
         
-        selected_indices = [i for i, checkbox in enumerate(self.column_checkboxes) if checkbox.isChecked()]
+        selected_indices = [i for i, checkbox in enumerate(self.column_checkboxes) if checkbox.isChecked()] # které sloupce uživatel zaškrtl
         if not selected_indices:
             QMessageBox.warning(self, "Chyba", "Nejprve vyberte alespoň jednu kategorii pro odeslání.")
             return
@@ -278,7 +284,7 @@ class MainWindow(QMainWindow):
                     self.save_warning = "\n\n(Poznámka: Přístupové údaje se nepodařilo uložit na disk.)"
                     
             payload = {}
-            for col_index in selected_indices:
+            for col_index in selected_indices: # Sestaví dict payload {"Kategorie 1": [id1, id2...], "Kategorie 2": [id3, id4...]}
                 category_name = self.category_rules[col_index].name
                 film_ids = []
                 for row in self.current_layout.id_table:
@@ -289,6 +295,8 @@ class MainWindow(QMainWindow):
             
             self.statusBar().showMessage(f"Připojuji se k API a odesílám {len(selected_indices)} sekcí...", 5000)
             self.set_ui_busy(True)
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            from api_client import ApiWorker
             self.worker = ApiWorker(self.current_api_url, self.current_token, self.current_region, payload, self.recovery_state)
             self.worker.success.connect(self._on_api_success)
             self.worker.error.connect(self._on_worker_error)
@@ -308,14 +316,14 @@ class MainWindow(QMainWindow):
             self.statusBar().clearMessage()
             return
         
-        def strip_accents(s):
+        def strip_accents(s): # Pomocná funkce pro odstranění diakritiky (háčků a čárek)
             return "".join(c for c in unicodedata.normalize("NFD", str(s)) if unicodedata.category(c) != "Mn")
             
         search_query = strip_accents(text.lower())
         found = False
         self.ui.tableView.clearSelection()
             
-        for r in range(self.table_model.rowCount()):
+        for r in range(self.table_model.rowCount()): # hledá shodu buňku po buňce
             for c in range(self.table_model.columnCount()):
                 index = self.table_model.index(r, c)
                 cell_data = self.table_model.data(index)
@@ -334,7 +342,7 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage(f"Film '{text}' nebyl nalezen.", 5000)
             
-    def focus_search(self):
+    def focus_search(self): # akce při stisku ctrl + f
         if not self.table_model or not self.current_layout or not self.current_layout.used_films:
             QMessageBox.information(self, "Hledání", "Není možné hledat, protože tabulka není načtena, nebo vyplněna.")
             return
@@ -344,7 +352,7 @@ class MainWindow(QMainWindow):
         else:
             self.show_floating_search()
             
-    def show_floating_search(self):
+    def show_floating_search(self): # zobrazení vyhledávacího políčka v případě, že je manu sbalené
         if not self.table_model or not self.current_layout or not self.current_layout.used_films:
             QMessageBox.information(self, "Hledání", "Není možné hledat, protože tabulka není načtena, nebo vyplněna.")
             return
@@ -360,11 +368,11 @@ class MainWindow(QMainWindow):
         self.ui.search_field.raise_()
         self.ui.search_field.setFocus()
     
-    def hide_floating_search(self):
+    def hide_floating_search(self): # když je manu sbalené a je vidět vyhledávací pole, toto ho po stisku esc nebo odkliknutí pryč schová
         if not self.is_menu_expanded:
             self.ui.search_field.hide()
                 
-    def set_ui_busy(self, busy: bool): # chrání aplikaci proti zběsilému klikání uživatele
+    def set_ui_busy(self, busy: bool): # chrání aplikaci proti zběsilému klikání uživatele - tlačítka se vypnou
         self.is_busy = busy
                 
         if busy:
@@ -399,7 +407,19 @@ class MainWindow(QMainWindow):
         else:
             super().closeEvent(event)
             
-    def _on_phase2_finished(self, layout_result):
+    def download_and_install_update(self, download_url): # stahování a instalace aktualizace
+        self.progress_dialog = QProgressDialog("Stahuji aktualizaci...", "Zrušit", 0, 100, self)
+        self.progress_dialog.setWindowTitle("Aktualizace")
+        self.progress_dialog.setWindowModality(Qt.WindowModality.WindowModal) # Zablokuje klikání do hlavní aplikace
+        self.progress_dialog.setValue(0)
+        self.download_worker = UpdateDownloadWorker(download_url)
+        self.download_worker.progress_signal.connect(self.progress_dialog.setValue)
+        self.download_worker.finished_signal.connect(self._on_download_finished)
+        self.download_worker.error_signal.connect(self._on_download_error)
+        self.progress_dialog.canceled.connect(self._on_download_canceled)
+        self.download_worker.start()
+            
+    def _on_phase2_finished(self, layout_result): # po úspěšném vyplnění rebufferem, updatuje data a předá je do tabulky
         self.statusBar().clearMessage()
         self.ui.search_field.clear()
         self.current_layout = layout_result
@@ -410,11 +430,11 @@ class MainWindow(QMainWindow):
             self.table_model.update_data(self.current_layout.result_table)
         self.statusBar().showMessage(self.current_layout.message, 5000)
                 
-    def _on_worker_error(self, error_msg, state = None):
+    def _on_worker_error(self, error_msg, state = None): # Zpracování VŠECH CHYB, které přijdou z vláken (načítání, výpočet, i API komunikace)
         self.recovery_state = state
         self.statusBar().clearMessage()
         
-        if state:
+        if state: # Pokud přišel stav z API workeru, musí ho bezpečně zapsat na disk
             with open(APP_DIR / "recovery_state.json", "w", encoding="utf-8") as f:
                 json.dump(state, f, ensure_ascii=False, indent=4)
             draft_id = state.get("draft_id")
@@ -424,11 +444,12 @@ class MainWindow(QMainWindow):
         if hasattr(self, "save_warning") and self.save_warning:
             error_msg += self.save_warning
             self.save_warning = ""
-        QMessageBox.critical(self, "Chyba", error_msg)
+        QApplication.restoreOverrideCursor()
         self.set_ui_busy(False)
+        QMessageBox.critical(self, "Chyba", error_msg)
         self.statusBar().showMessage("Operace selhala.", 5000)
         
-    def _on_phase1_finished(self, layout_result): 
+    def _on_phase1_finished(self, layout_result): # Výpočet základního rozvržení
         self.statusBar().clearMessage()
         self.ui.search_field.clear()
         self.current_layout = layout_result
@@ -436,7 +457,7 @@ class MainWindow(QMainWindow):
         self.phase1_layout = copy.deepcopy(self.current_layout)
         self.region_layouts[self.current_region] = copy.deepcopy(self.current_layout)
         other_region = "sk" if self.current_region == "cz" else "cz"
-        self.region_layouts[other_region] = None
+        self.region_layouts[other_region] = None # zneplatní tabulku pro druhý region, aby se při přepnutí musela vyrobit znovu a odpovídala novým datům
         if self.current_layout is None: return
         if self.table_model:
             self.table_model.update_data(self.current_layout.result_table)
@@ -447,7 +468,7 @@ class MainWindow(QMainWindow):
             final_message += f" | Nezařazeno ({unassigned_count}): {titles}"
         self.statusBar().showMessage(final_message, 8000)
         
-    def _cleanup_worker(self): # Vrací UI zpět do normálu po doběhnutí jakéhokoliv vlákna  
+    def _cleanup_worker(self): # Vrací UI zpět do normálu po doběhnutí jakéhokoliv vlákna, chrání proti spuštění opožděnými vlákny
         if self.sender() == self.worker:
             QApplication.restoreOverrideCursor()
             self.set_ui_busy(False)
@@ -469,12 +490,12 @@ class MainWindow(QMainWindow):
             cb.deleteLater()
         self.column_checkboxes.clear()
 
-        for rule in self.category_rules:
+        for rule in self.category_rules: # Dynamické vytvoření checkboxů podle toho, jaké sloupce Excel obsahuje
             checkbox = QCheckBox()
             self.ui.checkbox_layout.addWidget(checkbox, 1, Qt.AlignmentFlag.AlignCenter)
             self.column_checkboxes.append(checkbox)
             
-        self.table_model = FilmTableModel(empty_table, headers)
+        self.table_model = FilmTableModel(empty_table, headers) # vykreslení datového modelu do tabulky
         self.ui.tableView.setModel(self.table_model)
         self.ui.tableView.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.ui.tableView.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -488,20 +509,23 @@ class MainWindow(QMainWindow):
         self.statusBar().clearMessage()
         recovery_file = APP_DIR / "recovery_state.json"
         if recovery_file.exists():
-            recovery_file.unlink()
+            recovery_file.unlink() # odstraní soubor s uloženým nouzovým stavem, protože data už jsou na serveru
         if hasattr(self, "save_warning") and self.save_warning:
             message += self.save_warning
             self.save_warning = ""
+        QApplication.restoreOverrideCursor()
+        self.set_ui_busy(False)
         QMessageBox.information(self, "Hotovo", message)
         
     def _on_token_expired(self):
         self.statusBar().clearMessage()
-        self.set_ui_busy(False)
         self.current_token = None
+        QApplication.restoreOverrideCursor()
+        self.set_ui_busy(False)
         QMessageBox.warning(self, "Token vypršel", "Access token vypršel, zadejte nový.")
         self.send_to_cms()
             
-    def _apply_menu_state(self):
+    def _apply_menu_state(self): # překreslovaní menu podle toho, jestli je roztažené nebo ne
         buttons = [self.ui.btn_menu, self.ui.btn_load, self.ui.btn_create, self.ui.btn_rebuffer, self.ui.btn_reset, self.ui.btn_send, self.ui.btn_exit, self.ui.btn_search]
                 
         if self.is_menu_expanded:
@@ -547,7 +571,7 @@ class MainWindow(QMainWindow):
         self.ui.frame.setMaximumWidth(new_width)
         self._update_lang_buttons_style()
         
-    def _update_lang_buttons_style(self):
+    def _update_lang_buttons_style(self): # vizuální stav (podsvícení/zšednutí) přepínačů CZ a SK v menu podle aktuálního stavu
         if self.current_region == "cz":
             self.ui.btn_cz.setStyleSheet(self.STYLE_LANG_BTN_ACTIVE)
             self.ui.btn_sk.setStyleSheet(self.STYLE_LANG_BTN_INACTIVE)
@@ -555,32 +579,32 @@ class MainWindow(QMainWindow):
             self.ui.btn_cz.setStyleSheet(self.STYLE_LANG_BTN_INACTIVE)
             self.ui.btn_sk.setStyleSheet(self.STYLE_LANG_BTN_ACTIVE)
     
-    def _smart_swap_layout(self, layout, valid_films, new_region):
+    def _smart_swap_layout(self, layout, valid_films, new_region): # KDYŽ UŽIVATEL ROZMÍSTÍ FILMY NAPŘ. PRO CZ, APLIKACE SE POKUSÍ NAJÍT TY SAMÉ PRO SK, ABY MU UŠETŘILA PRÁCI
         new_layout = copy.deepcopy(layout)
-        valid_ids = {f.id for f in valid_films}
+        valid_ids = {f.id for f in valid_films} # Seznam všech ID filmů povolených v daném regionu
         
         for r_idx in range(len(new_layout.id_table)):
             for c_idx in range(len(new_layout.id_table[r_idx])):
                 f_id = new_layout.id_table[r_idx][c_idx]
                 
-                if f_id is not None and f_id not in valid_ids:
+                if f_id is not None and f_id not in valid_ids: # checkuje, jestli daný film může být i na homepage nového státu
                     old_title = new_layout.result_table[r_idx][c_idx]
                     old_title_lower = " ".join(old_title.lower().split())
                     base_title = old_title_lower
                     
-                    for suffix in [" cz", "-cz", " (cz)", " sk", "-sk", " (sk)"]:
+                    for suffix in [" cz", "-cz", " (cz)", " sk", "-sk", " (sk)"]: # Zbaví se koncovky starého názvu (např. "-cz")
                         if base_title.endswith(suffix):
                             base_title = base_title[:-len(suffix)].strip()
    
                             if base_title.endswith("-"):
                                 base_title = base_title[:-1].strip()
                             break
-                            
+                    # Výroba variant s koncovkou novou (např. "-sk")        
                     target_1 = f"{base_title} {new_region}"
                     target_2 = f"{base_title} ({new_region})"
                     target_3 = f"{base_title}-{new_region}"
                     target_4 = f"{base_title} - {new_region}"
-                    
+                    # Prohledá slovenské filmy a najde ten, co odpovídá vygenerovanému názvu
                     replacement = None
                     for f in valid_films:
                         f_title_lower = " ".join(f.title.lower().split())
@@ -589,7 +613,7 @@ class MainWindow(QMainWindow):
                             break
                         
                     success = False
-                    if replacement:
+                    if replacement: # Pokud nalezen, zkontroluje, zda film opravdu žánrově spadá i do tohoto konkrétního sloupce
                         cat_name = self.category_rules[c_idx].name
                         if cat_name in replacement.categories:
                             existing_cols = []
@@ -598,13 +622,13 @@ class MainWindow(QMainWindow):
                                     if new_layout.id_table[r_check][c_check] == replacement.id:
                                         existing_cols.append(c_check)
                                     
-                            if len(existing_cols) < 2 and not any(abs(c_idx - col) < 4 for col in existing_cols):
+                            if len(existing_cols) < 2 and not any(abs(c_idx - col) < 4 for col in existing_cols): # pravidlo vzdálenosti (max 2 výskyty stejného filmu a minimálně 4 pozice od sebe)
                                 new_layout.id_table[r_idx][c_idx] = replacement.id
                                 new_layout.result_table[r_idx][c_idx] = replacement.title
                                 new_layout.used_films.add(replacement.id)
                                 success = True
                                 
-                    if not success:
+                    if not success: # Pokud náhradní film neexistuje (nebo porušil distanční pravidlo), zůstane pole prázdné
                         new_layout.id_table[r_idx][c_idx] = None
                         new_layout.result_table[r_idx][c_idx] = ""
                         cat_name = self.category_rules[c_idx].name
@@ -613,9 +637,40 @@ class MainWindow(QMainWindow):
         new_layout.used_films = {f_id for row in new_layout.id_table for f_id in row if f_id is not None}
         return new_layout
     
-    def _on_search_click(self, event):
+    def _on_search_click(self, event): # pokud uživatel klikne myší do vyhledávacího pole
         if not self.table_model or not self.current_layout or not self.current_layout.used_films:
             QMessageBox.information(self, "Hledání", "Není možné hledat, protože tabulka není načtena, nebo vyplněna.")
-            self.setFocus() 
+            self.setFocus() # neumožní psát
             return
-        self._original_mouse_press(event)
+        self._original_mouse_press(event) # umožní psát
+        
+    def _on_update_available(self, new_version, download_url, message): # zeptá se uživatele co dál, pokud najde aktualizaci
+        update_dialog = QMessageBox.question(self, "Dostupná aktualizace", message, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        
+        if update_dialog == QMessageBox.StandardButton.Yes:
+            self.download_and_install_update(download_url)
+            
+    def _on_download_finished(self, file_path): # soubor stažen, uklidí gui a zapíná instalátor
+        self._cleanup_update_process()
+        
+        try:
+            subprocess.Popen([file_path, "/SILENT"]) # spustí instalaci, u Inno Setup, parametr /SILENT provede aktualizaci automaticky
+            QApplication.quit() # vypne aplikaci, aby mohla být přeinstalována
+        except Exception as e:
+            QMessageBox.critical(self, "Chyba", f"Nepodařilo se spustit instalátor: {str(e)}")
+            
+    def _on_download_error(self, error_message):
+        self._cleanup_update_process()
+        QMessageBox.critical(self, "Chyba stahování", error_message)
+        
+    def _on_download_canceled(self): # uživatel zrušil aktualizaci
+        if self.download_worker:
+            self.download_worker.cancel() # pošle vláknu info o zrušení
+            self._cleanup_update_process()
+    
+    def _cleanup_update_process(self):
+        if self.progress_dialog:
+            self.progress_dialog.close()
+        if self.download_worker:
+            self.download_worker.deleteLater()
+            self.download_worker = None
