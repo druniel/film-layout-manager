@@ -133,7 +133,7 @@ def refill_empty_slots(layout: dt.LayoutResult, films: list[dt.Film], category_r
     if any(len(cols) > 2 for cols in film_to_col.values()):
         raise ValueError("Kritická chyba: Vstupní rozvržení porušuje pravidlo maximálně 2 výskytů na film.")
     
-    eligible_films = [f for f in films if len(film_to_col.get(f.id, [])) < 2] # Vyfiltruje z databáze POUZE ty filmy, které jsou v tabulce jen 1x
+    eligible_films = [f for f in films if len(film_to_col.get(f.id, [])) < 2] # Vyfiltruje z databáze POUZE ty filmy, které jsou v tabulce jen 1x nebo 0x
     shuffled_films = list(eligible_films)
     random.shuffle(shuffled_films)
     remaining_caps = {rule.name: rule.capacity - layout.category_counts.get(rule.name, 0) for rule in category_rules}

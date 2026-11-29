@@ -54,14 +54,15 @@ class UpdateDownloadWorker(QThread):
         self._is_cancelled = True
         
     def run(self):
+        file_path = None
         try:
             response = requests.get(self.download_url, stream = True, timeout = 10)
             response.raise_for_status()
             total_size = int(response.headers.get("content-length", 0))
             temp_dir = tempfile.gettempdir()
-            filename = self.download_url.split("/")[-1]
+            filename = self.download_url.split("?")[0].split("/")[-1]
             if not filename.endswith(".exe"):
-                filename += "update_filmana.exe"
+                filename = "update_filmana.exe"
             file_path = os.path.join(temp_dir, filename)
             
             with open(file_path, "wb") as f:
@@ -75,6 +76,19 @@ class UpdateDownloadWorker(QThread):
                             progress = int((downloaded / total_size) * 100)
                             self.progress_signal.emit(progress)
             
+            if self._is_cancelled:
+                self._remove_partial_file(file_path)
+                return
+            
             self.finished_signal.emit(file_path)
         except Exception as e:
-            self.error_signal.emit(f"Chyba při stahování aktualizace: {str(e)}")
+            self._remove_partial_file(file_path)
+            if not self._is_cancelled:
+                self.error_signal.emit(f"Chyba při stahování aktualizace: {str(e)}")
+                
+    def _remove_partial_file(self, file_path):
+        if file_path and os.path.exists(file_path):
+            try:
+                os.remove(file_path) # odstraní soubor
+            except OSError:
+                pass

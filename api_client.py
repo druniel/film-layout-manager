@@ -3,10 +3,13 @@ import requests
 from requests.exceptions import HTTPError, RequestException
 from PySide6.QtCore import QThread, Signal
 
+class TokenExpiredError(Exception):
+    pass
+
 class ApiWorker(QThread):
     success = Signal(str)
     error = Signal(str, dict)
-    token_expired = Signal()
+    token_expired = Signal(dict)
     
     def __init__(self, api_url, token, homepage, payload, recovery_state = None):
         super().__init__()
@@ -14,7 +17,7 @@ class ApiWorker(QThread):
         self.token = token
         self.homepage = homepage
         self.payload = payload
-        self.state = recovery_state if recovery_state and recovery_state.get("api_url") == self.api_url and recovery_state.get("homepage") == self.homepage else {"draft_id": None, "completed_sections": [], "api_url": self.api_url, "homepage": self.homepage} # pokud appka předtím spadla a uživatel teď chce poslat data na stejnou homepage, tak se načte minulý stav - draft id a to co se už stihlo odeslat, jinak se vytvoří nový prázdný stav
+        self.state = recovery_state if recovery_state and isinstance(recovery_state, dict) and recovery_state.get("api_url") == self.api_url and recovery_state.get("homepage") == self.homepage and recovery_state.get("payload") == self.payload else {"draft_id": None, "completed_sections": [], "api_url": self.api_url, "homepage": self.homepage, "payload": self.payload} # pokud appka předtím spadla a uživatel teď chce poslat data na stejnou homepage, tak se načte minulý stav - draft id a to co se už stihlo odeslat, jinak se vytvoří nový prázdný stav
         
     def _make_request(self, method: str, endpoint: str, retry: bool = True, **kwargs):
         url = f"{self.api_url}{endpoint}"
@@ -35,8 +38,7 @@ class ApiWorker(QThread):
                     raise Exception(f"Chyba komunikace (bez odpovědi serveru): {e}")
                 status = e.response.status_code
                 if status == 401:
-                    self.token_expired.emit()
-                    return None
+                    raise TokenExpiredError()
                 elif status == 403:
                     raise Exception("Chyba oprávnění: Nemáte přístup k této akci.")
                 elif status == 429:
@@ -70,7 +72,6 @@ class ApiWorker(QThread):
             
             if not self.state["draft_id"]: # začíná tvořit nový draft
                 homepages_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
-                if homepages_data is None: return
                 if not homepages_data:
                     raise Exception("Pro tuto zemi nebyla nalezena žádná homepage.")    
                 if len(homepages_data) > 1:
@@ -82,7 +83,6 @@ class ApiWorker(QThread):
                 current_id = homepage_info["current"]["id"]
                 current_name = homepage_info["current"]["name"]
                 current_detail = self._make_request("GET", f"/admin/homepages/{current_id}")
-                if current_detail is None: return
                 server_section_names = [s.get("name") for s in current_detail.get("sections", [])]
             
                 for cat_name in self.payload.keys(): # Ověří, že všechny kategorie z aplikace fyzicky existují v redakčním systému
@@ -94,20 +94,19 @@ class ApiWorker(QThread):
             
                 draft_payload = {"country": country_id, "name": current_name, "template": current_id} # základ pro draft
                 
-                try: 
+                try:
                     draft_data = self._make_request("POST", "/admin/homepages", retry = False, json = draft_payload) # požadavek na vytvoření draftu, neopakuje se při chybě, aby se nevytvořilo draftů víc
-                    if draft_data is None: return
+                except TokenExpiredError:
+                    raise
                 except Exception as e: # Pokud vytvoření selhalo, zkusíme zjistit, jestli se draft náhodou nevytvořil (např. chyba spojení při přijímání odpovědi)
                     check_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
                     if check_data and check_data[0].get("draft"):
                         draft_data = self._make_request("GET", f"/admin/homepages/{check_data[0]['draft']['id']}")
-                        if draft_data is None: return
                     else:
                         raise Exception(f"Nepodařilo se vytvořit draft. Detail: {str(e)}")
                     
                 new_draft_id = draft_data["id"]
                 verify_hp_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
-                if verify_hp_data is None: return
                 v_hp = verify_hp_data[0]
                 
                 if not v_hp.get("draft") or v_hp["draft"]["id"] != new_draft_id:
@@ -120,7 +119,10 @@ class ApiWorker(QThread):
                 self.state["draft_id"] = new_draft_id # Uloží ID draftu do paměti (pro případ pádu aplikace)
             else: # Draft už existuje (aplikace dříve spadla a teď se obnovuje)
                 homepages_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
-                if homepages_data is None: return
+                if not homepages_data:
+                    raise Exception("Pro tuto zemi nebyla nalezena žádná homepage.")    
+                if len(homepages_data) > 1:
+                    raise Exception("Server vrátil více homepages. Výběr není jednoznačný.")
                 homepage_info = homepages_data[0]
                 if not homepage_info.get("draft"):
                     raise Exception("Přerušený draft byl pravděpodobně smazán nebo publikován.")
@@ -128,7 +130,6 @@ class ApiWorker(QThread):
                     raise Exception("Na serveru byl mezitím vytvořen jiný draft. Nelze pokračovat.")
                 
                 draft_data = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}") # Stáhne data rozpracovaného draftu
-                if draft_data is None: return
                 if draft_data.get("date_published_from") is not None:
                     raise Exception("Přerušený draft již byl mezitím publikován. Nelze pokračovat.")
             
@@ -139,7 +140,6 @@ class ApiWorker(QThread):
                 
                 if section_name in self.payload and section_id not in self.state["completed_sections"]: # Řeší jen sekce v payloadu, a ty, které ještě nebyly úspěšně odeslány
                     section_detail = self._make_request("GET", f"/admin/sections/{section_id}")
-                    if section_detail is None: return
                     if section_detail.get("homepage") != self.state["draft_id"]:
                         raise Exception(f"Kritická chyba integrity: Sekce '{section_name}' (ID {section_id}) nepatří k našemu draftu (ID {self.state['draft_id']}).")
                     valid_ids = set() 
@@ -147,7 +147,6 @@ class ApiWorker(QThread):
                     offset = 0
                     while True: # stáhne povolené filmy pro danou sekci, max 100 položek naráz
                         hints_data = self._make_request("GET", f"/admin/sections/{section_id}/hints?limit={limit}&offset={offset}")
-                        if hints_data is None: return
                         if not hints_data:
                             break
                         
@@ -169,12 +168,10 @@ class ApiWorker(QThread):
                     prepared_updates.append((section_id, update_payload))
             
             for section_id, update_payload in prepared_updates: # odesílání na server
-                update_section = self._make_request("PUT", f"/admin/sections/{section_id}", json = update_payload)
-                if update_section is None: return
+                self._make_request("PUT", f"/admin/sections/{section_id}", json = update_payload)
                 self.state["completed_sections"].append(section_id)
                     
             verify_draft = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}") # stahuje data ze serveru pro zpětnou kontrolu
-            if verify_draft is None: return
             if verify_draft.get("date_published_from") is not None:
                 raise Exception("Kritická chyba: Draft byl publikován!")
             
@@ -193,6 +190,8 @@ class ApiWorker(QThread):
                     raise Exception(f"Kritická chyba: Sekce '{name}' nebyla aktualizována.")
             
             self.success.emit(f"Data pro zemi {self.homepage.upper()} byla úspěšně odeslána!\n\nDraft ID: {self.state['draft_id']}\n\nDraft nyní čeká v CMS. Zkontrolujte změny a ručně jej publikujte.")
-            
+           
+        except TokenExpiredError:
+            self.token_expired.emit(self.state)
         except Exception as e:
             self.error.emit(str(e), self.state)
