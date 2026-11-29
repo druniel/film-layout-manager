@@ -16,7 +16,7 @@ from config import CURRENT_APP_VERSION, GITHUB_OWNER, GITHUB_REPO
 from updater import UpdateCheckerWorker, UpdateDownloadWorker
         
 class CMSDialog(QDialog):
-    def __init__(self, parent = None):
+    def __init__(self, parent = None, clear_token: bool = False):
         super().__init__(parent)
         self.setWindowTitle("Odeslat do CMS")
         self.setMinimumWidth(350)
@@ -34,7 +34,10 @@ class CMSDialog(QDialog):
         
         if self.saved_credentials:
             self.api_url.setText(self.saved_credentials.get("api_url", ""))
-            self.input_token.setText(self.saved_credentials.get("token", ""))
+            if not clear_token:
+                self.input_token.setText(self.saved_credentials.get("token", ""))
+            else:
+                self.input_token.setFocus()
             
         self.api_url.textEdited.connect(self.input_token.clear)
         self.btn_submit.clicked.connect(self.validate_and_submit)
@@ -43,10 +46,15 @@ class CMSDialog(QDialog):
         
     def validate_and_submit(self):
         url = self.api_url.text().strip()
-        parsed_url = urlparse(url)
         
         if not url or not self.input_token.text().strip():
             QMessageBox.warning(self, "Chyba", "Chybí URL nebo Access token.")
+            return
+        try:        
+            parsed_url = urlparse(url)
+            if parsed_url.port == 0 or parsed_url.netloc.endswith(":"): raise ValueError()
+        except ValueError:
+            QMessageBox.warning(self, "Chyba", "Zadaná URL adresa nebo číslo portu má neplatný formát.")
             return
         if parsed_url.scheme not in ["http", "https"] or not parsed_url.hostname:
             QMessageBox.warning(self, "Chyba", "Zadejte platnou URL adresu serveru začínající 'http://' nebo 'https://'.")
@@ -113,13 +121,14 @@ class MainWindow(QMainWindow):
         self.progress_dialog = None
         self.save_warning = ""
         self._token_expired_pending = False
+        self._expired_upload_context = None
         self.recovery_file = APP_DIR / "recovery_state.json" 
         
         if self.recovery_file.exists(): # Kontrola, zda předchozí odesílání neselhalo a neexistuje záloha rozpracovaného stavu, kontrola typu a zda obsahauje potřebné klíče
             try:
                 with open(self.recovery_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                if isinstance(data, dict) and all(k in data for k in ("homepage","payload", "api_url", "draft_id", "completed_sections")) and isinstance(data.get("homepage"), str) and isinstance(data.get("payload"), dict) and isinstance(data.get("completed_sections"), list):
+                if isinstance(data, dict) and all(k in data for k in ("homepage","payload", "api_url", "draft_id", "completed_sections")) and isinstance(data.get("homepage"), str) and isinstance(data.get("payload"), dict) and isinstance(data.get("completed_sections"), list) and data.get("draft_id"):
                     self.recovery_state = data
                 else:
                     self._clear_recovery_state()
@@ -128,6 +137,7 @@ class MainWindow(QMainWindow):
             
         self.update_worker = UpdateCheckerWorker(CURRENT_APP_VERSION, GITHUB_OWNER, GITHUB_REPO)
         self.update_worker.update_available.connect(self._on_update_available)
+        self.update_worker.finished.connect(self._cleanup_update_checker)
         self.update_worker.finished.connect(self.update_worker.deleteLater)
         self.update_worker.start()
         self.ui = Ui_MainWindow()
@@ -298,6 +308,13 @@ class MainWindow(QMainWindow):
                     film_ids.append(film_id)
             payload[category_name] = film_ids
             
+        empty_categories = [cat_name for cat_name, film_ids in payload.items() if not film_ids]
+        if empty_categories:
+            empty_cats_str = ", ".join(empty_categories)
+            question = QMessageBox.question(self, "Prázdné kategorie", f"Následující vybrané kategorie jsou v tabulce prázdné a v CMS se vymaže jejich obsah:\n\n{empty_cats_str}\n\nChcete přesto pokračovat?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if question != QMessageBox.StandardButton.Yes:
+                return
+            
         self._start_cms_upload(self.current_region, payload)
             
     def search_film(self): 
@@ -398,6 +415,21 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Probíhá výpočet", "Aplikaci nelze zavřít, dokud probíhá načítání nebo výpočet.\nProsím, vyčkejte na dokončení.")
             event.ignore()
         else:
+            if self.update_worker and self.update_worker.isRunning(): # počká na doběhnutí kontroly aktualizace pokud se stane že is busy je false
+                try:
+                    self.update_worker.update_available.disconnect(self._on_update_available)
+                except (RuntimeError, TypeError):
+                    pass
+                self.update_worker.wait()
+            if self.download_worker and self.download_worker.isRunning(): # bezpečně zruší případné stahování aktualizace
+                self.download_worker.cancel()
+                for signal in (self.download_worker.progress_signal, self.download_worker.finished_signal, self.download_worker.error_signal):
+                    try:
+                        signal.disconnect()
+                    except (RuntimeError, TypeError):
+                        pass
+                self._cleanup_update_process()
+                self.download_worker.wait()
             super().closeEvent(event)
             
     def download_and_install_update(self, download_url): # stahování a instalace aktualizace
@@ -430,11 +462,14 @@ class MainWindow(QMainWindow):
         
         if state: # Pokud přišel stav z API workeru, musí ho bezpečně zapsat na disk
             draft_id = state.get("draft_id")
-            draft_text = f"Draft ID {draft_id} je již vytvořen." if draft_id else "Draft zatím nebyl vytvořen."
-            done_count = len(state.get("completed_sections", []))
-            error_msg += f"\n\n--- STAV PŘENOSU ---\n{draft_text}\nHotových sekcí: {done_count}\n\nMůžete bezpečně kliknout na 'Odeslat' znovu, aplikace naváže tam, kde skončila."
-            if not self._save_recovery_state(state):
-                error_msg += "\n\nStav přenosu se nepodařilo uložit na disk. Chcete-li přenos zopakovat, nezavírejte aplikaci."           
+            if draft_id:
+                draft_text = f"Draft ID {draft_id} je již vytvořen." if draft_id else "Draft zatím nebyl vytvořen."
+                done_count = len(state.get("completed_sections", []))
+                error_msg += f"\n\n--- STAV PŘENOSU ---\n{draft_text}\nHotových sekcí: {done_count}\n\nMůžete bezpečně kliknout na 'Odeslat' znovu, aplikace naváže tam, kde skončila."
+                if not self._save_recovery_state(state):
+                    error_msg += "\n\nStav přenosu se nepodařilo uložit na disk. Chcete-li přenos zopakovat, nezavírejte aplikaci."  
+            else:
+                error_msg += "\n\n--- STAV PŘENOSU ---\nDraft na serveru zatím nebyl vytvořen."
         if hasattr(self, "save_warning") and self.save_warning:
             error_msg += self.save_warning
             self.save_warning = ""
@@ -468,10 +503,12 @@ class MainWindow(QMainWindow):
             self.set_ui_busy(False)
             self.worker = None
             if self._token_expired_pending:
+                context = self._expired_upload_context
+                self._expired_upload_context = None
                 self._token_expired_pending = False
                 QMessageBox.warning(self, "Token vypršel", "Access token vypršel, zadejte nový.")
-                if self.recovery_state:
-                    self._start_cms_upload(self.recovery_state.get("homepage"), self.recovery_state.get("payload"))
+                if context:
+                    self._start_cms_upload(context.get("homepage"), context.get("payload"), clear_token=True)
             
     def _on_load_finished(self, valid_films, category_rules, ignored_films): # Spustí se, až LoaderWorker přečte Excel
         self.statusBar().clearMessage()
@@ -516,9 +553,12 @@ class MainWindow(QMainWindow):
     def _on_token_expired(self, state):
         self.statusBar().clearMessage()
         self.current_token = None
-        if state:
+        if self.current_api_url:
+            save_credentials(self.current_api_url, "")
+        if state and state.get("draft_id"):
             self._save_recovery_state(state)
         self._token_expired_pending = True
+        self._expired_upload_context = state
             
     def _apply_menu_state(self): # překreslovaní menu podle toho, jestli je roztažené nebo ne
         buttons = [self.ui.btn_menu, self.ui.btn_load, self.ui.btn_create, self.ui.btn_rebuffer, self.ui.btn_reset, self.ui.btn_send, self.ui.btn_exit, self.ui.btn_search]
@@ -629,6 +669,18 @@ class MainWindow(QMainWindow):
                         cat_name = self.category_rules[c_idx].name
                         new_layout.category_counts[cat_name] -= 1
                         
+        num_rows = len(new_layout.id_table)
+        num_cols = len(new_layout.id_table[0]) if num_rows > 0 else 0
+        for c_idx in range(num_cols): # při nenalezení náhradního filmu ve druhém jazyce a tím pádem vzniku mezery posune filmy za mezerou nahoru
+            non_empty = [(new_layout.id_table[r][c_idx], new_layout.result_table[r][c_idx]) for r in range(num_rows) if new_layout.id_table[r][c_idx] is not None]
+            
+            for r in range(num_rows):
+                if r < len(non_empty):
+                    new_layout.id_table[r][c_idx], new_layout.result_table[r][c_idx] = non_empty[r]
+                else:
+                    new_layout.id_table[r][c_idx] = None
+                    new_layout.result_table[r][c_idx] = ""
+                                    
         new_layout.used_films = {f_id for row in new_layout.id_table for f_id in row if f_id is not None}
         return new_layout
     
@@ -646,6 +698,7 @@ class MainWindow(QMainWindow):
             self.download_and_install_update(download_url)
             
     def _on_download_finished(self, file_path): # soubor stažen, uklidí gui a zapíná instalátor
+        if self.download_worker and self.download_worker._is_cancelled: return # pojistka aby se instalace nespustila za žádný okolností pokud uživatel klikne na zrušení
         self._cleanup_update_process()
         
         try:
@@ -691,10 +744,10 @@ class MainWindow(QMainWindow):
         if self.sender() == self.download_worker:
             self.download_worker = None
             
-    def _start_cms_upload(self, region, payload):
+    def _start_cms_upload(self, region, payload, clear_token: bool = False):
         if self.is_busy: return
         
-        dialog = CMSDialog(self)
+        dialog = CMSDialog(self, clear_token=clear_token)
         if dialog.exec():
             self.current_api_url, self.current_token = dialog.get_data()
             if self.current_api_url and self.current_token:
@@ -715,14 +768,17 @@ class MainWindow(QMainWindow):
             self.worker.start()
     
     def _check_startup_recovery(self):
-        if self.recovery_state:
+        if self.recovery_state and self.recovery_state.get("draft_id"):
             region = self.recovery_state.get("homepage", "").upper()
             draft_id = self.recovery_state.get("draft_id")
-            draft_text = f"{draft_id}" if draft_id else "zatím nevytvořeno"
-            recovery_dialog = QMessageBox.question(self, "Dokončení přenosu", f"Chcete dokončit přerušený přenos pro jazyk: {region}, ID: {draft_text}?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            recovery_dialog = QMessageBox.question(self, "Dokončení přenosu", f"Chcete dokončit přerušený přenos pro jazyk: {region}, ID: {draft_id}?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
             if recovery_dialog == QMessageBox.StandardButton.Yes:
                 self._start_cms_upload(self.recovery_state.get("homepage"), self.recovery_state.get("payload"))
             else:
                 self._clear_recovery_state()
                 if draft_id:
                     QMessageBox.information(self, "Upozornění", f"V CMS zůstal rozpracovaný draft ID: {draft_id}")
+                    
+    def _cleanup_update_checker(self):
+        if self.sender() == self.update_worker:
+            self.update_worker = None

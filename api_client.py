@@ -6,6 +6,9 @@ from PySide6.QtCore import QThread, Signal
 class TokenExpiredError(Exception):
     pass
 
+class UncertainRequestError(Exception):
+    pass
+
 class ApiWorker(QThread):
     success = Signal(str)
     error = Signal(str, dict)
@@ -35,28 +38,35 @@ class ApiWorker(QThread):
                 return response.json()
             except HTTPError as e:
                 if e.response is None:
-                    raise Exception(f"Chyba komunikace (bez odpovědi serveru): {e}")
+                    raise UncertainRequestError(f"Chyba komunikace (bez odpovědi serveru): {e}")
                 status = e.response.status_code
                 if status == 401:
                     raise TokenExpiredError()
                 elif status == 403:
                     raise Exception("Chyba oprávnění: Nemáte přístup k této akci.")
                 elif status == 429:
-                    retry_time = int(e.response.headers.get("Retry-After", 5))
-                    last_error = e
-                    time.sleep(retry_time)
-                    continue
+                    if retry and attempt < max_retries - 1:
+                        try:
+                            retry_time = int(e.response.headers.get("Retry-After", 5))
+                        except (ValueError, TypeError):
+                            retry_time = 5
+                        retry_time = min(max(retry_time, 1), 30)
+                        last_error = e
+                        time.sleep(retry_time)
+                        continue
+                    else:
+                        raise Exception("Chyba API (429): Server je přetížen, zkuste to prosím později.")
                 elif status >= 500:
                     last_error = e
                 else:
                     raise Exception(f"Chyba API ({status}): {e.response.text}")
-            except RequestException as e:
+            except (RequestException, ValueError) as e:
                 last_error = e
                 
             if retry and attempt < max_retries - 1:
                 time.sleep(2)
         
-        raise Exception(f"Chyba komunikace s API: {max_retries} pokusů selhalo. Poslední chyba: {last_error}")
+        raise UncertainRequestError(f"Chyba komunikace s API: {max_retries} pokusů selhalo. Poslední chyba: {last_error}")
         
     def run(self):
         try:
@@ -67,7 +77,9 @@ class ApiWorker(QThread):
                     raise Exception(f"Kritická chyba: Do sekce '{section_name}' se snažíte odeslat duplicitní ID.")
                 
             country_map = {"cz": 60, "sk": 202}
-            country_id = country_map.get(self.homepage, 60)
+            if self.homepage not in country_map:
+                raise Exception(f"Kritická chyba: Neplatný region '{self.homepage}'. Očekává se 'cz' nebo 'sk'.")
+            country_id = country_map[self.homepage]
             prepared_updates = []
             
             if not self.state["draft_id"]: # začíná tvořit nový draft
@@ -96,27 +108,33 @@ class ApiWorker(QThread):
                 
                 try:
                     draft_data = self._make_request("POST", "/admin/homepages", retry = False, json = draft_payload) # požadavek na vytvoření draftu, neopakuje se při chybě, aby se nevytvořilo draftů víc
-                except TokenExpiredError:
-                    raise
-                except Exception as e: # Pokud vytvoření selhalo, zkusíme zjistit, jestli se draft náhodou nevytvořil (např. chyba spojení při přijímání odpovědi)
+                except UncertainRequestError as e: # Pokud vytvoření selhalo, zkusíme zjistit, jestli se draft náhodou nevytvořil (např. chyba spojení při přijímání odpovědi)
                     check_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
                     if check_data and check_data[0].get("draft"):
                         draft_data = self._make_request("GET", f"/admin/homepages/{check_data[0]['draft']['id']}")
+                        if draft_data.get("parent") != current_id:
+                            raise Exception("Chyba vazby: Nalezený draft nevychází z aktuální homepage.")
                     else:
                         raise Exception(f"Nepodařilo se vytvořit draft. Detail: {str(e)}")
                     
                 new_draft_id = draft_data["id"]
+                self.state["draft_id"] = new_draft_id # Uloží ID draftu do paměti (pro případ pádu aplikace)
                 verify_hp_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
+                if not verify_hp_data or len(verify_hp_data) > 1:
+                    self.state["draft_id"] = None
+                    raise Exception("Chyba vazby: Nepodařilo se jednoznačně ověřit stav homepage.")
+                
                 v_hp = verify_hp_data[0]
                 
                 if not v_hp.get("draft") or v_hp["draft"]["id"] != new_draft_id:
+                    self.state["draft_id"] = None
                     raise Exception("Chyba vazby: Nový draft se nepropsal jako aktivní draft dané homepage.")
                 if v_hp["current"]["id"] != current_id:
+                    self.state["draft_id"] = None
                     raise Exception("Chyba vazby: Během tvorby draftu se změnila aktuální produkční verze.")
                 if v_hp["draft"].get("date_published_from") is not None:
+                    self.state["draft_id"] = None
                     raise Exception("Chyba vazby: Nový draft byl mezitím publikován.")
-                
-                self.state["draft_id"] = new_draft_id # Uloží ID draftu do paměti (pro případ pádu aplikace)
             else: # Draft už existuje (aplikace dříve spadla a teď se obnovuje)
                 homepages_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
                 if not homepages_data:
@@ -130,6 +148,8 @@ class ApiWorker(QThread):
                     raise Exception("Na serveru byl mezitím vytvořen jiný draft. Nelze pokračovat.")
                 
                 draft_data = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}") # Stáhne data rozpracovaného draftu
+                if draft_data.get("country") != country_id:
+                    raise Exception("Kritická chyba integrity: Přerušený draft patří k jiné zemi. Nelze pokračovat.")
                 if draft_data.get("date_published_from") is not None:
                     raise Exception("Přerušený draft již byl mezitím publikován. Nelze pokračovat.")
             
