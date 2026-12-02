@@ -138,19 +138,31 @@ class ApiWorker(QThread):
             else: # Draft už existuje (aplikace dříve spadla a teď se obnovuje)
                 homepages_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
                 if not homepages_data:
+                    self.state["draft_id"] = None
+                    self.state["completed_sections"] = []
                     raise Exception("Pro tuto zemi nebyla nalezena žádná homepage.")    
                 if len(homepages_data) > 1:
+                    self.state["draft_id"] = None
+                    self.state["completed_sections"] = []
                     raise Exception("Server vrátil více homepages. Výběr není jednoznačný.")
                 homepage_info = homepages_data[0]
                 if not homepage_info.get("draft"):
+                    self.state["draft_id"] = None
+                    self.state["completed_sections"] = []
                     raise Exception("Přerušený draft byl pravděpodobně smazán nebo publikován.")
                 if homepage_info["draft"]["id"] != self.state["draft_id"]:
+                    self.state["draft_id"] = None
+                    self.state["completed_sections"] = []
                     raise Exception("Na serveru byl mezitím vytvořen jiný draft. Nelze pokračovat.")
                 
                 draft_data = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}") # Stáhne data rozpracovaného draftu
                 if draft_data.get("country") != country_id:
+                    self.state["draft_id"] = None
+                    self.state["completed_sections"] = []
                     raise Exception("Kritická chyba integrity: Přerušený draft patří k jiné zemi. Nelze pokračovat.")
                 if draft_data.get("date_published_from") is not None:
+                    self.state["draft_id"] = None
+                    self.state["completed_sections"] = []
                     raise Exception("Přerušený draft již byl mezitím publikován. Nelze pokračovat.")
             
             for section in draft_data.get("sections", []): # příprava dat pro aktualizaci sekcí, provádí se u nového i navazovaného draftu
@@ -193,6 +205,8 @@ class ApiWorker(QThread):
                     
             verify_draft = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}") # stahuje data ze serveru pro zpětnou kontrolu
             if verify_draft.get("date_published_from") is not None:
+                self.state["draft_id"] = None
+                self.state["completed_sections"] = []
                 raise Exception("Kritická chyba: Draft byl publikován!")
             
             server_sections = {s.get("name"): s for s in verify_draft.get("sections", [])}
@@ -205,7 +219,7 @@ class ApiWorker(QThread):
                 uploaded_plays = [i["play_id"] for i in actual_section.get("items", [])]
                 
                 if uploaded_plays != expected_plays:
-                    raise Exception(f"Ověření selhalo! Sekce '{name}' na severu se neshoduje s odeslanými daty.")
+                    raise Exception(f"Ověření selhalo! Sekce '{name}' na serveru se neshoduje s odeslanými daty.")
                 if actual_section.get("id") not in self.state["completed_sections"]:
                     raise Exception(f"Kritická chyba: Sekce '{name}' nebyla aktualizována.")
             

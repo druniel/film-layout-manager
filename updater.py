@@ -20,12 +20,15 @@ class UpdateCheckerWorker(QThread):
             
             if response.status_code == 200:
                 data = response.json()
-                latest_version = data.get("tag_name").lstrip("v")
+                latest_version = (data.get("tag_name") or "").lstrip("v")
                 
+                if not latest_version:
+                    self.no_update_signal.emit()
+                    return
                 if version.parse(latest_version) > version.parse(self.current_version):
                     download_url = ""
-                    for asset in data.get("assets", []):
-                        if asset.get("name", "").endswith(".exe"):
+                    for asset in (data.get("assets") or []):
+                        if (asset.get("name") or "").endswith(".exe"):
                             download_url = asset.get("browser_download_url")
                             break
                     
@@ -58,7 +61,10 @@ class UpdateDownloadWorker(QThread):
         try:
             response = requests.get(self.download_url, stream = True, timeout = 10)
             response.raise_for_status()
-            total_size = int(response.headers.get("content-length", 0))
+            try:
+                total_size = max(0, int(response.headers.get("content-length", 0)))
+            except (ValueError, TypeError):
+                total_size = 0
             temp_dir = tempfile.gettempdir()
             filename = self.download_url.split("?")[0].split("/")[-1]
             if not filename.endswith(".exe"):
@@ -73,7 +79,7 @@ class UpdateDownloadWorker(QThread):
                         f.write(chunk)
                         downloaded += len(chunk)
                         if total_size > 0:
-                            progress = int((downloaded / total_size) * 100)
+                            progress = min(100, int((downloaded / total_size) * 100))
                             self.progress_signal.emit(progress)
             
             if self._is_cancelled:

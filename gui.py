@@ -128,7 +128,17 @@ class MainWindow(QMainWindow):
             try:
                 with open(self.recovery_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                if isinstance(data, dict) and all(k in data for k in ("homepage","payload", "api_url", "draft_id", "completed_sections")) and isinstance(data.get("homepage"), str) and isinstance(data.get("payload"), dict) and isinstance(data.get("completed_sections"), list) and data.get("draft_id"):
+                is_valid = ( # kontrola základní struktury a typů dat, aby se předešlo chybám při načítání
+                    isinstance(data, dict)
+                    and data.get("homepage") in ("cz", "sk")
+                    and isinstance(data.get("api_url"), str) and bool(data["api_url"].strip())
+                    and type(data.get("draft_id")) is int and data["draft_id"] > 0
+                    and isinstance(data.get("payload"), dict) and bool(data["payload"])
+                    and all(isinstance(k, str) and bool(k.strip()) and isinstance(v, list) and all(type(fid) is int and fid > 0 for fid in v) for k, v in data["payload"].items())
+                    and isinstance(data.get("completed_sections"), list)
+                    and all(type(sid) is int and sid > 0 for sid in data["completed_sections"])
+                )
+                if is_valid:
                     self.recovery_state = data
                 else:
                     self._clear_recovery_state()
@@ -417,7 +427,7 @@ class MainWindow(QMainWindow):
         else:
             if self.update_worker and self.update_worker.isRunning(): # počká na doběhnutí kontroly aktualizace pokud se stane že is busy je false
                 try:
-                    self.update_worker.update_available.disconnect(self._on_update_available)
+                    self.update_worker.update_available.disconnect()
                 except (RuntimeError, TypeError):
                     pass
                 self.update_worker.wait()
@@ -463,13 +473,15 @@ class MainWindow(QMainWindow):
         if state: # Pokud přišel stav z API workeru, musí ho bezpečně zapsat na disk
             draft_id = state.get("draft_id")
             if draft_id:
-                draft_text = f"Draft ID {draft_id} je již vytvořen." if draft_id else "Draft zatím nebyl vytvořen."
+                draft_text = f"Draft ID {draft_id} je již vytvořen."
                 done_count = len(state.get("completed_sections", []))
                 error_msg += f"\n\n--- STAV PŘENOSU ---\n{draft_text}\nHotových sekcí: {done_count}\n\nMůžete bezpečně kliknout na 'Odeslat' znovu, aplikace naváže tam, kde skončila."
                 if not self._save_recovery_state(state):
                     error_msg += "\n\nStav přenosu se nepodařilo uložit na disk. Chcete-li přenos zopakovat, nezavírejte aplikaci."  
             else:
-                error_msg += "\n\n--- STAV PŘENOSU ---\nDraft na serveru zatím nebyl vytvořen."
+                if self.recovery_state and self.recovery_state.get("api_url") == state.get("api_url") and self.recovery_state.get("homepage") == state.get("homepage") and self.recovery_state.get("payload") == state.get("payload"): # nepatřil mrtvý stav k právě držené záloze?
+                    self._clear_recovery_state()
+                error_msg += "\n\n--- STAV PŘENOSU ---\nDraft na serveru zatím nebyl vytvořen, nebo již zanikl."
         if hasattr(self, "save_warning") and self.save_warning:
             error_msg += self.save_warning
             self.save_warning = ""
@@ -768,16 +780,15 @@ class MainWindow(QMainWindow):
             self.worker.start()
     
     def _check_startup_recovery(self):
-        if self.recovery_state and self.recovery_state.get("draft_id"):
+        draft_id = self.recovery_state.get("draft_id") if self.recovery_state else None
+        if self.recovery_state and draft_id:
             region = self.recovery_state.get("homepage", "").upper()
-            draft_id = self.recovery_state.get("draft_id")
             recovery_dialog = QMessageBox.question(self, "Dokončení přenosu", f"Chcete dokončit přerušený přenos pro jazyk: {region}, ID: {draft_id}?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
             if recovery_dialog == QMessageBox.StandardButton.Yes:
                 self._start_cms_upload(self.recovery_state.get("homepage"), self.recovery_state.get("payload"))
             else:
                 self._clear_recovery_state()
-                if draft_id:
-                    QMessageBox.information(self, "Upozornění", f"V CMS zůstal rozpracovaný draft ID: {draft_id}")
+                QMessageBox.information(self, "Upozornění", f"V CMS zůstal rozpracovaný draft ID: {draft_id}")
                     
     def _cleanup_update_checker(self):
         if self.sender() == self.update_worker:

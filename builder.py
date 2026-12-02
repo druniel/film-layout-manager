@@ -27,16 +27,16 @@ def _build_flow_graph(films: list[dt.Film], category_rules: list[dt.CategoryRule
         G.add_node(movie_node)
         
         match film.priority: #čím menší váha, tím raději algoritmus film použije
-            case 1: weight = -10000000000000000
-            case 2: weight = -1000000000000
-            case 3: weight = -100000000
-            case 4: weight = -10000
-            case _: weight = -1
+            case 1: weight = -10**50
+            case 2: weight = -10**45
+            case 3: weight = -10**40
+            case 4: weight = -10**35
+            case _: weight = -10**30
           
         original_columns = film_to_col.get(film.id, []) # ve kterých sloupcích (čísla) už tento konkrétní film leží (pro Fázi 2)  
         
         if original_columns: # pokud film už v rozvržení je, snížím jeho atraktivitu
-            weight = int(weight * 0.001)
+            weight //= 10**25
             
         G.add_edge("S", movie_node, capacity=1, weight=weight) #propojení uzlu zdroje > s uzlem filmu; kapacita = ze zdroje do uzlu film může jít logicky jen 1 film
         

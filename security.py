@@ -14,6 +14,9 @@ class DATA_BLOB(ctypes.Structure):
     ]
 
 crypt32 = ctypes.windll.crypt32
+kernel32 = ctypes.windll.kernel32
+kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+kernel32.LocalFree.restype = wintypes.HLOCAL
 
 crypt32.CryptProtectData.argtypes = [
     ctypes.POINTER(DATA_BLOB),
@@ -36,7 +39,7 @@ def encrypt_data(data_dict: dict) -> bytes:
     
     if success:
         encrypted_bytes = ctypes.string_at(out_blob.pbData, out_blob.cbData) # vytáhnutí zašifrovaných dat z paměti
-        ctypes.windll.kernel32.LocalFree(out_blob.pbData) # uvolnění paměti alokované pro výstupní blob
+        kernel32.LocalFree(out_blob.pbData) # uvolnění paměti alokované pro výstupní blob
         return encrypted_bytes
     else:
         raise Exception("Šifrování dat selhalo.")
@@ -61,7 +64,7 @@ def decrypt_data(encrypted_bytes: bytes) -> dict:
     
     if success:
         decrypted_bytes = ctypes.string_at(out_blob.pbData, out_blob.cbData)
-        ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+        kernel32.LocalFree(out_blob.pbData)
         json_str = decrypted_bytes.decode('utf-8')
         return json.loads(json_str)
     else:
@@ -84,8 +87,11 @@ def save_credentials(api_url: str, token: str):
         temp_file.replace(AUTH_FILE)
         return True
     except Exception as e:
-        if temp_file and temp_file.exists():
-            temp_file.unlink()
+        if temp_file:
+            try:
+                temp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
         return False
 
 def load_credentials() -> dict:

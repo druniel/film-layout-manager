@@ -18,13 +18,19 @@ def get_movie_categories(row, categories, excel_row, display_title, ignored_film
             return None # jakmile narazí na neplatnou hodnotu, ukončí celou funkci
     return tuple(valid_cats) #list s kategoriemi, do kterých daný film patří
 
-def get_all_category_names(df) -> list[str]: #vrátí hlavičku pokud není označená jako id film nebo priorit; tedy vrátí jen kategorie
-    return [col for col in df.columns if col not in {"ID", "Film", "Priorita", "Dostupnost"}]
+def get_all_category_names(df) -> list[str]: #vrátí hlavičku pokud není označená jako id filmu nebo priorita; tedy vrátí jen kategorie
+    return [col for col in df.columns if col not in {"ID", "Film", "Priorita", "Dostupnost"} and not str(col).startswith("Unnamed:") and str(col).strip()]
 
 def parse_region(val) -> tuple[str, ...]:
-    cleaned_val = str(val).strip().lower()
+    if pd.api.types.is_bool(val):
+        raise ValueError(f"Neplatná hodnota '{val}' ve sloupci 'Dostupnost'. Očekává se 'cz', 'sk', 'cz, sk' nebo prázdná hodnota.")
+    if pd.isna(val):
+        return ("cz", "sk")
     
-    if pd.isna(val) or not cleaned_val or cleaned_val == "nan" or cleaned_val in ["cz+sk", "cz/sk", "cz, sk", "cz,sk", "sk+cz", "sk/cz", "sk, cz", "sk,cz"]:
+    cleaned_val = str(val).strip().lower()
+    compact_val = "".join(cleaned_val.split())
+    
+    if not cleaned_val or cleaned_val == "nan" or compact_val in {"cz+sk", "cz/sk", "cz,sk", "cz;sk", "sk+cz", "sk/cz", "sk,cz", "sk;cz"}:
         return ("cz", "sk")
     if "cz" == cleaned_val:
         return ("cz",)
@@ -42,7 +48,7 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
     capacity_exceptions = {"Plná velikost 1": 1, "Plná velikost 2": 1, "Plná velikost 3": 1, "Náš výběr": 5}
     
     try:
-        df = pd.read_excel(file_path, header=0)
+        df = pd.read_excel(file_path, header=0, dtype=object)
     except Exception as e:
         raise ValueError("Vybraný soubor nelze načíst. Ujistěte se, že jde o platnou databázi filmů ve formátu Excel.")
         
@@ -60,13 +66,13 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
     df["_excel_row"] = df.index + 2 # Uloží původní čísla řádků z Excelu pro chybové hlášky, hlavička = +1 a pandas začíná na 0 takže další +1; vytváří nový pomocný sloupec
     df = df.dropna(how='all', subset=['ID', 'Film', 'Priorita']) # vyhodí prázdné řádky, resp ty, které nemají vyplněné žádné udaje u id film a priorita
     df["ID_num"] = pd.to_numeric(df["ID"], errors='coerce') #převádí první sloupec s prioritami na čísla a nečíselné hodnoty na NaN; vytváří nový pomocný sloupec
-    df["Priorita_num"] = pd.to_numeric(df["Priorita"], errors='coerce'); #vytváří nový pomocný sloupec
+    df["Priorita_num"] = pd.to_numeric(df["Priorita"], errors='coerce') #vytváří nový pomocný sloupec
     
     for _, row in df.iterrows():
         excel_row = row["_excel_row"]
         
         raw_title_val = row["Film"]
-        if pd.isna(raw_title_val) or not str(raw_title_val).strip() or str(raw_title_val).strip().lower() == "nan":
+        if pd.isna(raw_title_val) or not str(raw_title_val).strip() or str(raw_title_val).strip().lower() == "nan" or pd.api.types.is_bool(raw_title_val):
             ignored_films.append(f"Řádek {excel_row}: Chybí název filmu.")
             continue
         
@@ -77,7 +83,7 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
             continue
         
         raw_id = row["ID_num"]
-        if pd.isna(raw_id) or math.isinf(raw_id) or not float(raw_id).is_integer() or raw_id <= 0:
+        if pd.api.types.is_bool(row["ID"]) or pd.isna(raw_id) or math.isinf(raw_id) or not float(raw_id).is_integer() or raw_id <= 0:
             ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - ID musí být platné kladné celé číslo.")
             continue
         
@@ -87,7 +93,7 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
             continue
         
         raw_priority = row["Priorita_num"]
-        if pd.isna(raw_priority) or math.isinf(raw_priority) or not float(raw_priority).is_integer() or not (1 <= raw_priority <= 4):
+        if pd.api.types.is_bool(row["Priorita"]) or pd.isna(raw_priority) or math.isinf(raw_priority) or not float(raw_priority).is_integer() or not (1 <= raw_priority <= 4):
             ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - Priorita musí být celé číslo v rozsahu 1-4.")
             continue
         
