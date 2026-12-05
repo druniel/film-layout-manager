@@ -509,7 +509,7 @@ class MainWindow(QMainWindow):
             else:
                 if self.recovery_state and self.recovery_state.get("api_url") == state.get("api_url") and self.recovery_state.get("homepage") == state.get("homepage") and self.recovery_state.get("payload") == state.get("payload"): # nepatřil mrtvý stav k právě držené záloze?
                     self._clear_recovery_state()
-                error_msg += "\n\n--- STAV PŘENOSU ---\nDraft na serveru zatím nebyl vytvořen, nebo již zanikl."
+                error_msg += "\n\n--- STAV PŘENOSU ---\nNový draft na serveru zatím nebyl vytvořen, nebo rozpracovaný draft již zanikl."
         if hasattr(self, "save_warning") and self.save_warning:
             error_msg += self.save_warning
             self.save_warning = ""
