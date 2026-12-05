@@ -1,5 +1,5 @@
 from PySide6.QtWidgets import QMainWindow, QMessageBox, QFileDialog, QHeaderView, QApplication, QCheckBox, QDialog, QVBoxLayout, QFormLayout, QPushButton, QLineEdit, QProgressDialog
-from PySide6.QtCore import Qt, QSize, QItemSelectionModel, QThread, QTimer
+from PySide6.QtCore import Qt, QSize, QItemSelectionModel, QThread, QTimer, QEvent
 from PySide6.QtGui import QShortcut, QKeySequence
 import qtawesome as qta
 import copy
@@ -387,10 +387,17 @@ class MainWindow(QMainWindow):
         self.ui.search_field.show()
         self.ui.search_field.raise_()
         self.ui.search_field.setFocus()
+        app = QApplication.instance()
+        if app:
+            app.installEventFilter(self) # zapne zachytávání událostí pomocí eventfilter metody
     
     def hide_floating_search(self): # když je manu sbalené a je vidět vyhledávací pole, toto ho po stisku esc nebo odkliknutí pryč schová
+        app = QApplication.instance()
+        if app:
+            app.removeEventFilter(self) # když plovoucí vyhledávací pole zmizí, vypne se i zachytávání událostí pomocí metody eventfilter
         if not self.is_menu_expanded:
             self.ui.search_field.hide()
+            self.ui.search_field.clearFocus() # odebere kurzor z už skrytého vyhledávacího pole
                 
     def set_ui_busy(self, busy: bool): # chrání aplikaci proti zběsilému klikání uživatele - tlačítka se vypnou
         self.is_busy = busy
@@ -440,6 +447,10 @@ class MainWindow(QMainWindow):
                         pass
                 self._cleanup_update_process()
                 self.download_worker.wait()
+                
+            app = QApplication.instance()
+            if app:
+                app.removeEventFilter(self)
             super().closeEvent(event)
             
     def download_and_install_update(self, download_url): # stahování a instalace aktualizace
@@ -455,6 +466,23 @@ class MainWindow(QMainWindow):
         self.download_worker.finished.connect(self.download_worker.deleteLater)
         self.download_worker.error_signal.connect(self._on_download_error)
         self.download_worker.start()
+        
+    def eventFilter(self, watched, event): # každá událost je zachycena a pokud je kliknuto myší mimo vyhledávací pole, tak se pole schová
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and not self.is_menu_expanded
+            and self.ui.search_field.isVisible()
+            and self.ui.search_field.parent() is self.ui.centralwidget
+            and hasattr(event, "globalPosition")
+        ):
+            global_pos = event.globalPosition().toPoint() # souřadnice kliknutí
+            in_search = self.ui.search_field.rect().contains(self.ui.search_field.mapFromGlobal(global_pos)) # počítá, zda kliknutí bylo uvnitř vyhledávacího pole
+            in_btn = self.ui.btn_search.rect().contains(self.ui.btn_search.mapFromGlobal(global_pos)) # počítá, zda kliknutí bylo uvnitř tlačítka pro vyhledávání
+            popup = QApplication.activePopupWidget()
+            in_popup = bool(popup and popup.rect().contains(popup.mapFromGlobal(global_pos))) # počítá, zda kliknutí bylo uvnitř nějakého popup okna (např. kontextového menu)
+            if not (in_search or in_btn or in_popup):
+                self.hide_floating_search()
+        return super().eventFilter(watched, event) # vrací true nebo false, true = zpracování a nic dalšího, false = zpracování a předání dál do aplikace (např kliknu na přepínač jazyka, takže se zavře plovoucí okno a zároveň se přepne jazyk)
             
     def _on_phase2_finished(self, layout_result): # po úspěšném vyplnění rebufferem, updatuje data a předá je do tabulky
         self.statusBar().clearMessage()
@@ -595,6 +623,9 @@ class MainWindow(QMainWindow):
             self.ui.btn_search.hide()
             self.ui.widget_lang_expanded.show()
             self.ui.btn_lang_collapsed.hide()
+            app = QApplication.instance() # vrací odkaz na objekt aplikace, který vznikl v main.py
+            if app:
+                app.removeEventFilter(self)
         else:
             new_width = 50
             self.is_menu_expanded = False
