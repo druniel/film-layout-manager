@@ -1,4 +1,4 @@
-from PySide6.QtWidgets import QMainWindow, QMessageBox, QFileDialog, QHeaderView, QApplication, QCheckBox, QDialog, QVBoxLayout, QFormLayout, QPushButton, QLineEdit, QProgressDialog
+from PySide6.QtWidgets import QMainWindow, QMessageBox, QFileDialog, QHeaderView, QApplication, QCheckBox, QDialog, QVBoxLayout, QFormLayout, QPushButton, QLineEdit, QProgressDialog, QLabel
 from PySide6.QtCore import Qt, QSize, QItemSelectionModel, QThread, QTimer, QEvent
 from PySide6.QtGui import QShortcut, QKeySequence
 import qtawesome as qta
@@ -16,29 +16,55 @@ from config import CURRENT_APP_VERSION, GITHUB_OWNER, GITHUB_REPO
 from updater import UpdateCheckerWorker, UpdateDownloadWorker
         
 class CMSDialog(QDialog):
-    def __init__(self, parent = None, clear_token: bool = False):
+    def __init__(self, parent = None, clear_token: bool = False, region: str = "cz", recovery_state: dict | None = None):
         super().__init__(parent)
-        self.setWindowTitle("Odeslat do CMS")
+        self._locked_url: str | None = None
         self.setMinimumWidth(350)
         layout = QVBoxLayout(self)
         form_layout = QFormLayout()
-        self.api_url = QLineEdit()
+        self.api_url = QLineEdit(self)
         self.api_url.setPlaceholderText("Vložte URL API...")
-        self.input_token = QLineEdit()
+        self.input_token = QLineEdit(self)
         self.input_token.setPlaceholderText("Vložte Access token...")
         self.input_token.setEchoMode(QLineEdit.EchoMode.Password)
-        form_layout.addRow("API:", self.api_url)
-        form_layout.addRow("Access token:", self.input_token)
-        self.btn_submit = QPushButton("Odeslat")
         self.saved_credentials = load_credentials()
         
-        if self.saved_credentials:
-            self.api_url.setText(self.saved_credentials.get("api_url", ""))
-            if not clear_token:
+        if isinstance(recovery_state, dict) and recovery_state.get("draft_id"):
+            effective_region = str(recovery_state.get("homepage", region))
+            country_id = 60 if effective_region == "cz" else 202
+            self.setWindowTitle("Dokončit přenos do CMS")
+            self.btn_submit = QPushButton("Dokončit přenos")
+            self.lbl_country = QLabel(f"{effective_region.upper()} (ID země: {country_id})")
+            self.lbl_source_id = QLabel(str(recovery_state.get("source_id", "-")))
+            self.lbl_draft_id = QLabel(str(recovery_state.get("draft_id", "-")))
+            form_layout.addRow("Země:", self.lbl_country)
+            form_layout.addRow("Zdrojová homepage ID:", self.lbl_source_id)
+            form_layout.addRow("Rozpracovaný draft ID:", self.lbl_draft_id)
+            locked_url = str(recovery_state.get("api_url", "")).strip().rstrip("/")
+            self._locked_url = locked_url
+            self.api_url.setText(locked_url)
+            self.api_url.setReadOnly(True)
+            
+            if self.saved_credentials and not clear_token and self.saved_credentials.get("api_url", "").strip().rstrip("/") == locked_url:
                 self.input_token.setText(self.saved_credentials.get("token", ""))
             else:
                 self.input_token.setFocus()
+        else:
+            country_id = 60 if region == "cz" else 202
+            self.setWindowTitle("Odeslat do CMS")
+            self.btn_submit = QPushButton("Odeslat")
+            self.lbl_country = QLabel(f"{region.upper()} (ID země: {country_id})")
+            form_layout.addRow("Země:", self.lbl_country)
             
+            if self.saved_credentials:
+                self.api_url.setText(self.saved_credentials.get("api_url", ""))
+                if not clear_token:
+                    self.input_token.setText(self.saved_credentials.get("token", ""))
+                else:
+                    self.input_token.setFocus()
+            
+        form_layout.addRow("API:", self.api_url)
+        form_layout.addRow("Access token:", self.input_token)
         self.api_url.textEdited.connect(self.input_token.clear)
         self.btn_submit.clicked.connect(self.validate_and_submit)
         layout.addLayout(form_layout)
@@ -47,6 +73,9 @@ class CMSDialog(QDialog):
     def validate_and_submit(self):
         url = self.api_url.text().strip()
         
+        if self._locked_url is not None and url.rstrip("/") != self._locked_url:
+            QMessageBox.warning(self, "Chyba", "V režimu dokončení přenosu nelze měnit adresu serveru.")
+            return
         if not url or not self.input_token.text().strip():
             QMessageBox.warning(self, "Chyba", "Chybí URL nebo Access token.")
             return
@@ -137,6 +166,7 @@ class MainWindow(QMainWindow):
                     and all(isinstance(k, str) and bool(k.strip()) and isinstance(v, list) and all(type(fid) is int and fid > 0 for fid in v) for k, v in data["payload"].items())
                     and isinstance(data.get("completed_sections"), list)
                     and all(type(sid) is int and sid > 0 for sid in data["completed_sections"])
+                    and type(data.get("source_id")) is int and data["source_id"] > 0
                 )
                 if is_valid:
                     self.recovery_state = data
@@ -299,6 +329,33 @@ class MainWindow(QMainWindow):
         
     def send_to_cms(self):
         if self.is_busy: return
+        if isinstance(self.recovery_state, dict) and self.recovery_state.get("draft_id"):
+            rec_region = str(self.recovery_state.get("homepage", "")).upper()
+            rec_url = self.recovery_state.get("api_url", "")
+            rec_source = self.recovery_state.get("source_id", "-")
+            rec_draft = self.recovery_state.get("draft_id", "-")
+            done_cnt = len(self.recovery_state.get("completed_sections", []))
+            total_cnt = len(self.recovery_state.get("payload", {}))
+            msg_box = QMessageBox(self)
+            msg_box.setWindowTitle("Rozpracovaný přenos")
+            msg_box.setIcon(QMessageBox.Icon.Question)
+            msg_box.setText(f"Existuje nedokončený přenos:\n\n" f"Server: {rec_url}\n" f"Země: {rec_region}\n" f"Zdrojová homepage ID: {rec_source}\n" f"Draft ID: {rec_draft}\n" f"Hotových sekcí: {done_cnt} / {total_cnt}\n\n" f"Chcete dokončit tento přenos, nebo zahájit nový přenos?")
+            btn_resume = msg_box.addButton("Dokončit přenos", QMessageBox.ButtonRole.AcceptRole)
+            btn_new = msg_box.addButton("Nový přenos", QMessageBox.ButtonRole.DestructiveRole)
+            msg_box.addButton("Zrušit", QMessageBox.ButtonRole.RejectRole)
+            msg_box.setDefaultButton(btn_resume)
+            msg_box.exec()
+            
+            clicked = msg_box.clickedButton()
+            if clicked == btn_resume:
+                self._start_cms_upload(self.recovery_state["homepage"], self.recovery_state["payload"], resume=True)
+                return
+            elif clicked == btn_new:
+                self._clear_recovery_state()
+                self.set_ui_busy(False)
+            else:
+                return
+            
         if not self.phase1_layout or not self.current_layout:
             QMessageBox.warning(self, "Chyba", "Nejprve musíte vygenerovat rozvržení.")
             return
@@ -420,7 +477,7 @@ class MainWindow(QMainWindow):
             self.ui.btn_create.setEnabled(bool(self.films and self.category_rules))
             self.ui.btn_rebuffer.setEnabled(bool(self.phase1_layout))
             self.ui.btn_reset.setEnabled(bool(self.phase1_layout))
-            self.ui.btn_send.setEnabled(bool(self.phase1_layout))
+            self.ui.btn_send.setEnabled(bool(self.phase1_layout or self.recovery_state))
             self.ui.btn_cz.setEnabled(bool(self.films and self.category_rules))
             self.ui.btn_sk.setEnabled(bool(self.films and self.category_rules))
             self.ui.btn_lang_collapsed.setEnabled(bool(self.films and self.category_rules))
@@ -500,7 +557,9 @@ class MainWindow(QMainWindow):
         
         if state: # Pokud přišel stav z API workeru, musí ho bezpečně zapsat na disk
             draft_id = state.get("draft_id")
-            if draft_id:
+            if state.get("preserve_recovery"):
+                error_msg += "\n\n--- STAV PŘENOSU ---\nObnova přenosu byla zastavena bez zápisu na server. Původní rozpracovaný stav zůstal zachován."
+            elif draft_id:
                 draft_text = f"Draft ID {draft_id} je již vytvořen."
                 done_count = len(state.get("completed_sections", []))
                 error_msg += f"\n\n--- STAV PŘENOSU ---\n{draft_text}\nHotových sekcí: {done_count}\n\nMůžete bezpečně kliknout na 'Odeslat' znovu, aplikace naváže tam, kde skončila."
@@ -553,7 +612,7 @@ class MainWindow(QMainWindow):
                 self._token_expired_pending = False
                 QMessageBox.warning(self, "Token vypršel", "Access token vypršel, zadejte nový.")
                 if context:
-                    self._start_cms_upload(context.get("homepage"), context.get("payload"), clear_token=True)
+                    self._start_cms_upload(context.get("homepage"), context.get("payload"), clear_token=True, resume=bool(context.get("draft_id")))
             
     def _on_load_finished(self, valid_films, category_rules, ignored_films): # Spustí se, až LoaderWorker přečte Excel
         self.statusBar().clearMessage()
@@ -792,10 +851,15 @@ class MainWindow(QMainWindow):
         if self.sender() == self.download_worker:
             self.download_worker = None
             
-    def _start_cms_upload(self, region, payload, clear_token: bool = False):
+    def _start_cms_upload(self, region, payload, clear_token: bool = False, resume: bool = False):
         if self.is_busy: return
         
-        dialog = CMSDialog(self, clear_token=clear_token)
+        active_recovery = copy.deepcopy(self.recovery_state) if resume and isinstance(self.recovery_state, dict) else None
+        if resume and not active_recovery:
+            QMessageBox.warning(self, "Chyba", "Data pro dokončení přenosu nejsou k dispozici.")
+            return
+        
+        dialog = CMSDialog(self, clear_token=clear_token, region=region, recovery_state=active_recovery)
         if dialog.exec():
             self.current_api_url, self.current_token = dialog.get_data()
             if self.current_api_url and self.current_token:
@@ -803,11 +867,12 @@ class MainWindow(QMainWindow):
                 if not save_credentials(self.current_api_url, self.current_token):
                     self.save_warning = "\n\n(Poznámka: Přístupové údaje se nepodařilo uložit na disk.)"
                               
-            self.statusBar().showMessage(f"Připojuji se k API a odesílám {len(payload)} sekcí...", 5000)
+            self.statusBar().showMessage(f"Připojuji se k API: {self.current_api_url} ({region.upper()}) a odesílám {len(payload)} sekcí...", 0)
             self.set_ui_busy(True)
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             from api_client import ApiWorker
-            self.worker = ApiWorker(self.current_api_url, self.current_token, region, payload, copy.deepcopy(self.recovery_state))
+            self.worker = ApiWorker(self.current_api_url, self.current_token, region, payload, active_recovery)
+            self.worker.status_info.connect(self._on_worker_status)
             self.worker.success.connect(self._on_api_success)
             self.worker.error.connect(self._on_worker_error)
             self.worker.token_expired.connect(self._on_token_expired)
@@ -816,16 +881,22 @@ class MainWindow(QMainWindow):
             self.worker.start()
     
     def _check_startup_recovery(self):
-        draft_id = self.recovery_state.get("draft_id") if self.recovery_state else None
-        if self.recovery_state and draft_id:
-            region = self.recovery_state.get("homepage", "").upper()
-            recovery_dialog = QMessageBox.question(self, "Dokončení přenosu", f"Chcete dokončit přerušený přenos pro jazyk: {region}, ID: {draft_id}?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if isinstance(self.recovery_state, dict) and self.recovery_state.get("draft_id"):
+            region = str(self.recovery_state.get("homepage", "")).upper()
+            api_url = self.recovery_state.get("api_url", "")
+            source_id = self.recovery_state.get("source_id", "-")
+            draft_id = self.recovery_state.get("draft_id")
+            recovery_dialog = QMessageBox.question(self, "Dokončení přenosu", f"Chcete dokončit přerušený přenos?\n\nServer: {api_url}\nZemě: {region}\nZdrojová homepage ID: {source_id}\nDraft ID: {draft_id}", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,)
             if recovery_dialog == QMessageBox.StandardButton.Yes:
-                self._start_cms_upload(self.recovery_state.get("homepage"), self.recovery_state.get("payload"))
+                self._start_cms_upload(self.recovery_state["homepage"], self.recovery_state["payload"], resume=True)
             else:
                 self._clear_recovery_state()
-                QMessageBox.information(self, "Upozornění", f"V CMS zůstal rozpracovaný draft ID: {draft_id}")
+                self.set_ui_busy(False)
+                QMessageBox.information(self, "Upozornění", f"V CMS ({api_url}) zůstal rozpracovaný draft ID: {draft_id}")
                     
     def _cleanup_update_checker(self):
         if self.sender() == self.update_worker:
             self.update_worker = None
+    
+    def _on_worker_status(self, info_msg):
+        self.statusBar().showMessage(info_msg, 0)

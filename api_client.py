@@ -1,4 +1,6 @@
 import time
+import copy
+from typing import Any
 import requests
 from requests.exceptions import HTTPError, RequestException
 from PySide6.QtCore import QThread, Signal
@@ -13,14 +15,21 @@ class ApiWorker(QThread):
     success = Signal(str)
     error = Signal(str, dict)
     token_expired = Signal(dict)
+    status_info = Signal(str)
     
     def __init__(self, api_url, token, homepage, payload, recovery_state = None):
         super().__init__()
-        self.api_url = api_url.rstrip("/")
+        self.api_url = api_url.strip().rstrip("/")
         self.token = token
         self.homepage = homepage
         self.payload = payload
-        self.state = recovery_state if recovery_state and isinstance(recovery_state, dict) and recovery_state.get("api_url") == self.api_url and recovery_state.get("homepage") == self.homepage and recovery_state.get("payload") == self.payload else {"draft_id": None, "completed_sections": [], "api_url": self.api_url, "homepage": self.homepage, "payload": self.payload} # pokud appka předtím spadla a uživatel teď chce poslat data na stejnou homepage, tak se načte minulý stav - draft id a to co se už stihlo odeslat, jinak se vytvoří nový prázdný stav
+        self.is_recovery = recovery_state is not None
+        self.recovery_input = copy.deepcopy(recovery_state)
+        self.state: dict[str, Any]
+        if not self.is_recovery:
+            self.state = {"source_id": None,"draft_id": None, "completed_sections": [], "api_url": self.api_url, "homepage": self.homepage, "payload": self.payload}
+        else:
+            self.state = {"preserve_recovery": True}
         
     def _make_request(self, method: str, endpoint: str, retry: bool = True, **kwargs):
         url = f"{self.api_url}{endpoint}"
@@ -70,6 +79,30 @@ class ApiWorker(QThread):
         
     def run(self):
         try:
+            if self.is_recovery:
+                if not isinstance(self.recovery_input, dict):
+                    raise Exception("Kritická chyba: Obnovená data mají neplatnou strukturu. Nelze pokračovat.")
+                is_valid = ( # kontrola základní struktury a typů dat, aby se předešlo chybám při načítání
+                    self.recovery_input.get("homepage") in ("cz", "sk")
+                    and isinstance(self.recovery_input.get("api_url"), str) and bool(self.recovery_input["api_url"].strip())
+                    and type(self.recovery_input.get("draft_id")) is int and self.recovery_input["draft_id"] > 0
+                    and isinstance(self.recovery_input.get("payload"), dict) and bool(self.recovery_input["payload"])
+                    and all(isinstance(k, str) and bool(k.strip()) and isinstance(v, list) and all(type(fid) is int and fid > 0 for fid in v) for k, v in self.recovery_input["payload"].items())
+                    and isinstance(self.recovery_input.get("completed_sections"), list)
+                    and all(type(sid) is int and sid > 0 for sid in self.recovery_input["completed_sections"])
+                    and type(self.recovery_input.get("source_id")) is int and self.recovery_input["source_id"] > 0
+                )
+                if not is_valid:
+                    raise Exception("Kritická chyba: Obnovená data mají neplatnou strukturu. Nelze pokračovat.")
+                if self.recovery_input["api_url"].strip().rstrip("/") != self.api_url:
+                    raise Exception("Kritická chyba: Obnovená data mají jinou URL API než aktuální nastavení. Nelze pokračovat.")
+                if self.recovery_input["homepage"] != self.homepage:
+                    raise Exception("Kritická chyba: Obnovená data mají jinou zemi než aktuální nastavení. Nelze pokračovat.")
+                if self.recovery_input["payload"] != self.payload:
+                    raise Exception("Kritická chyba: Obnovená data mají jiný obsah než aktuální nastavení. Nelze pokračovat.")
+                
+                self.state = copy.deepcopy(self.recovery_input)
+                
             for section_name, plays_list in self.payload.items():
                 if not all(isinstance(film_id, int) for film_id in plays_list):
                     raise Exception(f"Kritická chyba: Do sekce '{section_name}' se snažíte odeslat nečíselné ID.")
@@ -82,7 +115,7 @@ class ApiWorker(QThread):
             country_id = country_map[self.homepage]
             prepared_updates = []
             
-            if not self.state["draft_id"]: # začíná tvořit nový draft
+            if not self.is_recovery: # začíná tvořit nový draft
                 homepages_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
                 if not homepages_data:
                     raise Exception("Pro tuto zemi nebyla nalezena žádná homepage.")    
@@ -91,9 +124,13 @@ class ApiWorker(QThread):
                 homepage_info = homepages_data[0]
                 if homepage_info.get("draft"):
                     raise Exception("V CMS je už aktivní draft.")
-
-                current_id = homepage_info["current"]["id"]
-                current_name = homepage_info["current"]["name"]
+                
+                current_obj = homepage_info.get("current")
+                current_id = current_obj.get("id") if isinstance(current_obj, dict) else None
+                current_name = current_obj.get("name") if isinstance(current_obj, dict) else None
+                if not (type(current_id) is int and current_id > 0 and isinstance(current_name, str) and bool (current_name.strip())): # zda je current id kladne cele cislo a current name neprazdny text
+                    raise Exception("Kritická chyba integrity: Aktuální produkční verze homepage je neplatná.")
+                                
                 current_detail = self._make_request("GET", f"/admin/homepages/{current_id}")
                 server_section_names = [s.get("name") for s in current_detail.get("sections", [])]
             
@@ -105,6 +142,7 @@ class ApiWorker(QThread):
                         raise Exception(f"Kategorie '{cat_name}' se na homepage vyskytuje vícekrát ({occurrences}x). Mapování není jednoznačné.")
             
                 draft_payload = {"country": country_id, "name": current_name, "template": current_id} # základ pro draft
+                self.status_info.emit(f"Server: {self.api_url} | Země: {self.homepage.upper()} ({country_id}) | Zdrojová homepage ID: {current_id}")
                 
                 try:
                     draft_data = self._make_request("POST", "/admin/homepages", retry = False, json = draft_payload) # požadavek na vytvoření draftu, neopakuje se při chybě, aby se nevytvořilo draftů víc
@@ -113,10 +151,10 @@ class ApiWorker(QThread):
                 except UncertainRequestError as e: # Pokud vytvoření selhalo, zkusíme zjistit, jestli se draft náhodou nevytvořil (např. chyba spojení při přijímání odpovědi)
                     try:
                         check_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
-                    except Exception:
+                    except Exception: # nejde internet, timeout, chyba 500, check data nevzniklo
                         self.state["post_uncertain"] = True
                         raise Exception(f"Při vytváření draftu došlo k chybě spojení. Nelze ověřit stav draftu. Detail: {str(e)}")
-                    if not (isinstance(check_data, list) and len(check_data) == 1 and isinstance(check_data[0], dict) and "draft" in check_data[0] and (check_data[0]["draft"] is None or isinstance(check_data[0]["draft"], dict))):
+                    if not (isinstance(check_data, list) and len(check_data) == 1 and isinstance(check_data[0], dict) and "draft" in check_data[0] and (check_data[0]["draft"] is None or isinstance(check_data[0]["draft"], dict))): # server odpověděl a check data existuje, ale je v ní nesmysl
                         self.state["post_uncertain"] = True
                         raise Exception(f"Při vytváření draftu došlo k chybě spojení. Nelze ověřit stav draftu. Detail: {str(e)}")
                     if check_data[0]["draft"] is not None:
@@ -129,51 +167,87 @@ class ApiWorker(QThread):
                     
                 new_draft_id = draft_data["id"]
                 self.state["draft_id"] = new_draft_id # Uloží ID draftu do paměti (pro případ pádu aplikace)
+                self.state["source_id"] = current_id # Uloží ID aktuální produkční verze do paměti (pro případ pádu aplikace)
                 verify_hp_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
                 if not verify_hp_data or len(verify_hp_data) > 1:
                     self.state["draft_id"] = None
+                    self.state["source_id"] = None
                     raise Exception("Chyba vazby: Nepodařilo se jednoznačně ověřit stav homepage.")
                 
                 v_hp = verify_hp_data[0]
                 
                 if not v_hp.get("draft") or v_hp["draft"]["id"] != new_draft_id:
                     self.state["draft_id"] = None
+                    self.state["source_id"] = None
                     raise Exception("Chyba vazby: Nový draft se nepropsal jako aktivní draft dané homepage.")
                 if v_hp["current"]["id"] != current_id:
                     self.state["draft_id"] = None
+                    self.state["source_id"] = None
                     raise Exception("Chyba vazby: Během tvorby draftu se změnila aktuální produkční verze.")
                 if v_hp["draft"].get("date_published_from") is not None:
                     self.state["draft_id"] = None
+                    self.state["source_id"] = None
                     raise Exception("Chyba vazby: Nový draft byl mezitím publikován.")
             else: # Draft už existuje (aplikace dříve spadla a teď se obnovuje)
                 homepages_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
                 if not homepages_data:
-                    self.state["draft_id"] = None
-                    self.state["completed_sections"] = []
+                    self.state = {"preserve_recovery": True}
                     raise Exception("Pro tuto zemi nebyla nalezena žádná homepage.")    
                 if len(homepages_data) > 1:
-                    self.state["draft_id"] = None
-                    self.state["completed_sections"] = []
+                    self.state = {"preserve_recovery": True}
                     raise Exception("Server vrátil více homepages. Výběr není jednoznačný.")
+                
                 homepage_info = homepages_data[0]
-                if not homepage_info.get("draft"):
+                current_obj = homepage_info.get("current")
+                if not isinstance(current_obj, dict):
+                    self.state = {"preserve_recovery": True}
+                    raise Exception("Kritická chyba integrity: Aktuální produkční verze homepage je neplatná.")
+                if not homepage_info.get("draft") and current_obj.get("id") in (self.state["source_id"], self.state["draft_id"]):
                     self.state["draft_id"] = None
+                    self.state["source_id"] = None
                     self.state["completed_sections"] = []
                     raise Exception("Přerušený draft byl pravděpodobně smazán nebo publikován.")
-                if homepage_info["draft"]["id"] != self.state["draft_id"]:
-                    self.state["draft_id"] = None
-                    self.state["completed_sections"] = []
+                if current_obj.get("id") != self.state["source_id"]:
+                    self.state = {"preserve_recovery": True}
+                    raise Exception("Na serveru se mezitím změnila produkční verze. Nelze pokračovat.")
+                if not isinstance(homepage_info.get("draft"), dict) or homepage_info["draft"].get("id") != self.state["draft_id"]:
+                    self.state = {"preserve_recovery": True}
                     raise Exception("Na serveru byl mezitím vytvořen jiný draft. Nelze pokračovat.")
                 
                 draft_data = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}") # Stáhne data rozpracovaného draftu
                 if draft_data.get("country") != country_id:
-                    self.state["draft_id"] = None
-                    self.state["completed_sections"] = []
+                    self.state = {"preserve_recovery": True}
                     raise Exception("Kritická chyba integrity: Přerušený draft patří k jiné zemi. Nelze pokračovat.")
                 if draft_data.get("date_published_from") is not None:
                     self.state["draft_id"] = None
+                    self.state["source_id"] = None
                     self.state["completed_sections"] = []
                     raise Exception("Přerušený draft již byl mezitím publikován. Nelze pokračovat.")
+                if draft_data.get("parent") != self.state["source_id"]:
+                    self.state = {"preserve_recovery": True}
+                    raise Exception("Kritická chyba integrity: Přerušený draft nepatří k aktuální živé homepage. Nelze pokračovat.")
+                
+                draft_section_names = [s.get("name") for s in draft_data.get("sections", [])]
+                for cat_name in self.payload.keys():
+                    occurrences = draft_section_names.count(cat_name)
+                    if occurrences == 0:
+                        self.state = {"preserve_recovery": True}
+                        raise Exception(f"Kategorie '{cat_name}' v rozpracovaném draftu neexistuje.")
+                    elif occurrences > 1:
+                        self.state = {"preserve_recovery": True}
+                        raise Exception(f"Kategorie '{cat_name}' se v rozpracovaném draftu vyskytuje vícekrát ({occurrences}x).")
+
+                sections_by_id = {s.get("id"): s for s in draft_data.get("sections", []) if isinstance(s, dict)}
+                for done_id in self.state["completed_sections"]:
+                    done_sec = sections_by_id.get(done_id)
+                    if not done_sec:
+                        self.state = {"preserve_recovery": True}
+                        raise Exception(f"Kritická chyba integrity: Dříve uložená sekce ID {done_id} v draftu chybí.")
+                    done_name = done_sec.get("name")
+                    actual_plays = [i.get("play_id") for i in done_sec.get("items", [])]
+                    if done_name not in self.payload or actual_plays != self.payload[done_name]:
+                        self.state = {"preserve_recovery": True}
+                        raise Exception(f"Kritická chyba integrity: Obsah sekce '{done_name}' (ID {done_id}) neodpovídá rozpracovanému přenosu.")
             
             for section in draft_data.get("sections", []): # příprava dat pro aktualizaci sekcí, provádí se u nového i navazovaného draftu
                 section_name = section.get("name")
@@ -209,6 +283,8 @@ class ApiWorker(QThread):
                     update_payload = {"custom_names": custom_names_list, "landing_page": is_landing_page, "names": section_detail.get("names", []), "plays": plays_list} # data co půjdou na server
                     prepared_updates.append((section_id, update_payload))
             
+            self.status_info.emit(f"Server: {self.api_url} | Země: {self.homepage.upper()} ({country_id}) | Zdroj ID: {self.state['source_id']} | Draft ID: {self.state['draft_id']}")
+            
             for section_id, update_payload in prepared_updates: # odesílání na server
                 self._make_request("PUT", f"/admin/sections/{section_id}", json = update_payload)
                 self.state["completed_sections"].append(section_id)
@@ -216,6 +292,7 @@ class ApiWorker(QThread):
             verify_draft = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}") # stahuje data ze serveru pro zpětnou kontrolu
             if verify_draft.get("date_published_from") is not None:
                 self.state["draft_id"] = None
+                self.state["source_id"] = None
                 self.state["completed_sections"] = []
                 raise Exception("Kritická chyba: Draft byl publikován!")
             
