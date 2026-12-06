@@ -509,7 +509,12 @@ class MainWindow(QMainWindow):
             else:
                 if self.recovery_state and self.recovery_state.get("api_url") == state.get("api_url") and self.recovery_state.get("homepage") == state.get("homepage") and self.recovery_state.get("payload") == state.get("payload"): # nepatřil mrtvý stav k právě držené záloze?
                     self._clear_recovery_state()
-                error_msg += "\n\n--- STAV PŘENOSU ---\nNový draft na serveru zatím nebyl vytvořen, nebo rozpracovaný draft již zanikl."
+                if state.get("uncertain_draft_id"):
+                    error_msg += f"\n\n--- STAV PŘENOSU ---\nV CMS existuje neověřený draft s ID {state['uncertain_draft_id']}. Nic nebylo přepsáno a před dalším pokusem doporučuji kontrolu v CMS."
+                elif state.get("post_uncertain"):
+                    error_msg += "\n\n--- STAV PŘENOSU ---\nKvůli výpadku spojení není možné ověřit, zda byl draft v CMS vytvořen. Nic nebylo přepsáno a doporučuji kontrolu v CMS."
+                else:
+                    error_msg += "\n\n--- STAV PŘENOSU ---\nNový draft na serveru nebyl vytvořen, nebo rozpracovaný draft již zanikl."
         if hasattr(self, "save_warning") and self.save_warning:
             error_msg += self.save_warning
             self.save_warning = ""

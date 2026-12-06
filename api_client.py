@@ -108,14 +108,24 @@ class ApiWorker(QThread):
                 
                 try:
                     draft_data = self._make_request("POST", "/admin/homepages", retry = False, json = draft_payload) # požadavek na vytvoření draftu, neopakuje se při chybě, aby se nevytvořilo draftů víc
+                    if not (isinstance(draft_data,dict) and type(draft_data.get("id")) is int and draft_data["id"] > 0):
+                        raise UncertainRequestError("Při odesílání požadavku na vytvoření draftu server vrátil neplatnou odpověď.")
                 except UncertainRequestError as e: # Pokud vytvoření selhalo, zkusíme zjistit, jestli se draft náhodou nevytvořil (např. chyba spojení při přijímání odpovědi)
-                    check_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
-                    if check_data and check_data[0].get("draft"):
-                        draft_data = self._make_request("GET", f"/admin/homepages/{check_data[0]['draft']['id']}")
-                        if draft_data.get("parent") != current_id:
-                            raise Exception("Chyba vazby: Nalezený draft nevychází z aktuální homepage.")
-                    else:
-                        raise Exception(f"Nepodařilo se vytvořit draft. Detail: {str(e)}")
+                    try:
+                        check_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
+                    except Exception:
+                        self.state["post_uncertain"] = True
+                        raise Exception(f"Při vytváření draftu došlo k chybě spojení. Nelze ověřit stav draftu. Detail: {str(e)}")
+                    if not (isinstance(check_data, list) and len(check_data) == 1 and isinstance(check_data[0], dict) and "draft" in check_data[0] and (check_data[0]["draft"] is None or isinstance(check_data[0]["draft"], dict))):
+                        self.state["post_uncertain"] = True
+                        raise Exception(f"Při vytváření draftu došlo k chybě spojení. Nelze ověřit stav draftu. Detail: {str(e)}")
+                    if check_data[0]["draft"] is not None:
+                        found_id = check_data[0]["draft"].get("id")
+                        self.state["post_uncertain"] = True
+                        self.state["uncertain_draft_id"] = found_id
+                        raise Exception(f"Při vytváření draftu došlo k chybě spojení. Draft byl ale mezitím vytvořen (ID {found_id}) a nelze ověřit, zda patří k tomuto přenosu. Zkontrolujte v CMS.")
+                    
+                    raise Exception(f"Nepodařilo se vytvořit draft. Detail: {str(e)}")
                     
                 new_draft_id = draft_data["id"]
                 self.state["draft_id"] = new_draft_id # Uloží ID draftu do paměti (pro případ pádu aplikace)
