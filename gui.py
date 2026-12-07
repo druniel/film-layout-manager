@@ -29,14 +29,16 @@ class CMSDialog(QDialog):
         self.input_token.setEchoMode(QLineEdit.EchoMode.Password)
         self.saved_credentials = load_credentials()
         
-        if isinstance(recovery_state, dict) and recovery_state.get("draft_id"):
+        if isinstance(recovery_state, dict) and (recovery_state.get("draft_id") or recovery_state.get("post_in_flight")):
             effective_region = str(recovery_state.get("homepage", region))
             country_id = 60 if effective_region == "cz" else 202
+            raw_draft = recovery_state.get("draft_id")
+            draft_text = str(raw_draft) if raw_draft else "nepotvrzeno (přerušeno při vytváření)"
             self.setWindowTitle("Dokončit přenos do CMS")
             self.btn_submit = QPushButton("Dokončit přenos")
             self.lbl_country = QLabel(f"{effective_region.upper()} (ID země: {country_id})")
             self.lbl_source_id = QLabel(str(recovery_state.get("source_id", "-")))
-            self.lbl_draft_id = QLabel(str(recovery_state.get("draft_id", "-")))
+            self.lbl_draft_id = QLabel(draft_text)
             form_layout.addRow("Země:", self.lbl_country)
             form_layout.addRow("Zdrojová homepage ID:", self.lbl_source_id)
             form_layout.addRow("Rozpracovaný draft ID:", self.lbl_draft_id)
@@ -153,22 +155,12 @@ class MainWindow(QMainWindow):
         self._expired_upload_context = None
         self.recovery_file = APP_DIR / "recovery_state.json" 
         
-        if self.recovery_file.exists(): # Kontrola, zda předchozí odesílání neselhalo a neexistuje záloha rozpracovaného stavu, kontrola typu a zda obsahauje potřebné klíče
+        if self.recovery_file.exists():
             try:
+                from api_client import is_valid_recovery_data
                 with open(self.recovery_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                is_valid = ( # kontrola základní struktury a typů dat, aby se předešlo chybám při načítání
-                    isinstance(data, dict)
-                    and data.get("homepage") in ("cz", "sk")
-                    and isinstance(data.get("api_url"), str) and bool(data["api_url"].strip())
-                    and type(data.get("draft_id")) is int and data["draft_id"] > 0
-                    and isinstance(data.get("payload"), dict) and bool(data["payload"])
-                    and all(isinstance(k, str) and bool(k.strip()) and isinstance(v, list) and all(type(fid) is int and fid > 0 for fid in v) for k, v in data["payload"].items())
-                    and isinstance(data.get("completed_sections"), list)
-                    and all(type(sid) is int and sid > 0 for sid in data["completed_sections"])
-                    and type(data.get("source_id")) is int and data["source_id"] > 0
-                )
-                if is_valid:
+                if is_valid_recovery_data(data):
                     self.recovery_state = data
                 else:
                     self._clear_recovery_state()
@@ -225,7 +217,6 @@ class MainWindow(QMainWindow):
         if self.is_busy or self.current_region == new_region:
             return
         self.ui.search_field.clear()
-        self._clear_recovery_state()
         old_region = self.current_region
         self.current_region = new_region
         self._update_lang_buttons_style()
@@ -313,7 +304,6 @@ class MainWindow(QMainWindow):
     def reset_table(self): # vymaže data v tabulce i v paměti
         if self.is_busy: return
         self.ui.search_field.clear()
-        self._clear_recovery_state()
         self.current_layout = None
         self.phase1_layout = None
         self.region_layouts = {"cz": None, "sk": None}
@@ -329,44 +319,73 @@ class MainWindow(QMainWindow):
         
     def send_to_cms(self):
         if self.is_busy: return
-        if isinstance(self.recovery_state, dict) and self.recovery_state.get("draft_id"):
+        discard_previous_recovery = False
+
+        if self._has_active_recovery() and isinstance(self.recovery_state, dict):
             rec_region = str(self.recovery_state.get("homepage", "")).upper()
             rec_url = self.recovery_state.get("api_url", "")
             rec_source = self.recovery_state.get("source_id", "-")
-            rec_draft = self.recovery_state.get("draft_id", "-")
+            raw_draft = self.recovery_state.get("draft_id")
+            rec_draft = str(raw_draft) if raw_draft else "nepotvrzeno (přerušeno při vytváření)"
             done_cnt = len(self.recovery_state.get("completed_sections", []))
             total_cnt = len(self.recovery_state.get("payload", {}))
+
             msg_box = QMessageBox(self)
             msg_box.setWindowTitle("Rozpracovaný přenos")
             msg_box.setIcon(QMessageBox.Icon.Question)
-            msg_box.setText(f"Existuje nedokončený přenos:\n\n" f"Server: {rec_url}\n" f"Země: {rec_region}\n" f"Zdrojová homepage ID: {rec_source}\n" f"Draft ID: {rec_draft}\n" f"Hotových sekcí: {done_cnt} / {total_cnt}\n\n" f"Chcete dokončit tento přenos, nebo zahájit nový přenos?")
+            msg_box.setText(
+                f"Existuje nedokončený přenos:\n\n"
+                f"Server: {rec_url}\n"
+                f"Země: {rec_region}\n"
+                f"Zdrojová homepage ID: {rec_source}\n"
+                f"Draft ID: {rec_draft}\n"
+                f"Hotových sekcí: {done_cnt} / {total_cnt}\n\n"
+                f"Chcete dokončit tento přenos, nebo zahájit nový přenos?"
+            )
             btn_resume = msg_box.addButton("Dokončit přenos", QMessageBox.ButtonRole.AcceptRole)
             btn_new = msg_box.addButton("Nový přenos", QMessageBox.ButtonRole.DestructiveRole)
             msg_box.addButton("Zrušit", QMessageBox.ButtonRole.RejectRole)
             msg_box.setDefaultButton(btn_resume)
             msg_box.exec()
-            
+
             clicked = msg_box.clickedButton()
             if clicked == btn_resume:
                 self._start_cms_upload(self.recovery_state["homepage"], self.recovery_state["payload"], resume=True)
                 return
             elif clicked == btn_new:
-                self._clear_recovery_state()
-                self.set_ui_busy(False)
+                selected_ready = bool(
+                    self.phase1_layout
+                    and self.current_layout
+                    and any(cb.isChecked() for cb in self.column_checkboxes)
+                )
+                if not selected_ready:
+                    confirm_discard = QMessageBox.question(
+                        self,
+                        "Zahodit rozpracovaný přenos",
+                        f"Pro nový přenos zatím nemáte vygenerované rozvržení s vybranými kategoriemi.\n\n"
+                        f"Chcete přesto trvale zahodit záznam o rozpracovaném přenosu (Server: {rec_url}, Draft ID: {rec_draft})?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    if confirm_discard == QMessageBox.StandardButton.Yes:
+                        self._clear_recovery_state()
+                        self.set_ui_busy(False)
+                    return
+                discard_previous_recovery = True
             else:
                 return
-            
+
         if not self.phase1_layout or not self.current_layout:
             QMessageBox.warning(self, "Chyba", "Nejprve musíte vygenerovat rozvržení.")
             return
-        
-        selected_indices = [i for i, checkbox in enumerate(self.column_checkboxes) if checkbox.isChecked()] # které sloupce uživatel zaškrtl
+
+        selected_indices = [i for i, checkbox in enumerate(self.column_checkboxes) if checkbox.isChecked()]
         if not selected_indices:
             QMessageBox.warning(self, "Chyba", "Nejprve vyberte alespoň jednu kategorii pro odeslání.")
             return
-        
+
         payload = {}
-        for col_index in selected_indices: # Sestaví dict payload {"Kategorie 1": [id1, id2...], "Kategorie 2": [id3, id4...]}
+        for col_index in selected_indices:
             category_name = self.category_rules[col_index].name
             film_ids = []
             for row in self.current_layout.id_table:
@@ -374,15 +393,21 @@ class MainWindow(QMainWindow):
                 if film_id is not None:
                     film_ids.append(film_id)
             payload[category_name] = film_ids
-            
+
         empty_categories = [cat_name for cat_name, film_ids in payload.items() if not film_ids]
         if empty_categories:
             empty_cats_str = ", ".join(empty_categories)
-            question = QMessageBox.question(self, "Prázdné kategorie", f"Následující vybrané kategorie jsou v tabulce prázdné a v CMS se vymaže jejich obsah:\n\n{empty_cats_str}\n\nChcete přesto pokračovat?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            question = QMessageBox.question(
+                self,
+                "Prázdné kategorie",
+                f"Následující vybrané kategorie jsou v tabulce prázdné a v CMS se vymaže jejich obsah:\n\n{empty_cats_str}\n\nChcete přesto pokračovat?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
             if question != QMessageBox.StandardButton.Yes:
                 return
-            
-        self._start_cms_upload(self.current_region, payload)
+
+        self._start_cms_upload(self.current_region, payload, discard_previous_recovery=discard_previous_recovery)
             
     def search_film(self): 
         if not self.table_model: return
@@ -477,7 +502,7 @@ class MainWindow(QMainWindow):
             self.ui.btn_create.setEnabled(bool(self.films and self.category_rules))
             self.ui.btn_rebuffer.setEnabled(bool(self.phase1_layout))
             self.ui.btn_reset.setEnabled(bool(self.phase1_layout))
-            self.ui.btn_send.setEnabled(bool(self.phase1_layout or self.recovery_state))
+            self.ui.btn_send.setEnabled(bool(self.phase1_layout or self._has_active_recovery()))
             self.ui.btn_cz.setEnabled(bool(self.films and self.category_rules))
             self.ui.btn_sk.setEnabled(bool(self.films and self.category_rules))
             self.ui.btn_lang_collapsed.setEnabled(bool(self.films and self.category_rules))
@@ -546,7 +571,6 @@ class MainWindow(QMainWindow):
         self.ui.search_field.clear()
         self.current_layout = layout_result
         if self.current_layout is None: return
-        self._clear_recovery_state()
         self.region_layouts[self.current_region] = copy.deepcopy(self.current_layout)
         if self.table_model:
             self.table_model.update_data(self.current_layout.result_table)
@@ -555,23 +579,49 @@ class MainWindow(QMainWindow):
     def _on_worker_error(self, error_msg, state = None): # Zpracování VŠECH CHYB, které přijdou z vláken (načítání, výpočet, i API komunikace)
         self.statusBar().clearMessage()
         
-        if state: # Pokud přišel stav z API workeru, musí ho bezpečně zapsat na disk
+        if state:
             draft_id = state.get("draft_id")
             if state.get("preserve_recovery"):
                 error_msg += "\n\n--- STAV PŘENOSU ---\nObnova přenosu byla zastavena bez zápisu na server. Původní rozpracovaný stav zůstal zachován."
+            elif (draft_id or state.get("post_in_flight")) and state.get("conflict_detected"):
+                done_count = len(state.get("completed_sections", []))
+                error_msg += (
+                    f"\n\n--- STAV PŘENOSU ---\n"
+                    f"U rozpracovaného draftu ID {draft_id} byl zjištěn konflikt změn v CMS (hotových sekcí: {done_count}).\n"
+                    f"Další zápis byl zastaven, aby nedošlo k přepsání úprav jiného editora. "
+                    f"Vraťte kolidující změnu v CMS zpět pro 'Dokončit přenos', nebo draft v CMS ručně dořešte a zvolte 'Nový přenos'."
+                )
+                if not self._save_recovery_state(state):
+                    error_msg += "\n\nStav přenosu se nepodařilo uložit na disk. Chcete-li přenos zopakovat, nezavírejte aplikaci."
             elif draft_id:
                 draft_text = f"Draft ID {draft_id} je již vytvořen."
                 done_count = len(state.get("completed_sections", []))
                 error_msg += f"\n\n--- STAV PŘENOSU ---\n{draft_text}\nHotových sekcí: {done_count}\n\nMůžete bezpečně kliknout na 'Odeslat' znovu, aplikace naváže tam, kde skončila."
                 if not self._save_recovery_state(state):
-                    error_msg += "\n\nStav přenosu se nepodařilo uložit na disk. Chcete-li přenos zopakovat, nezavírejte aplikaci."  
+                    error_msg += "\n\nStav přenosu se nepodařilo uložit na disk. Chcete-li přenos zopakovat, nezavírejte aplikaci."
+            elif state.get("post_in_flight"):
+                error_msg += (
+                    "\n\n--- STAV PŘENOSU ---\n"
+                    "Přenos byl přerušen během vytváření draftu a stav v CMS zatím nešlo ověřit. "
+                    "Záznam o záměru byl zachován – při dalším pokusu o dokončení aplikace nejprve provede kontrolní čtení."
+                )
+                if not self._save_recovery_state(state):
+                    error_msg += "\n\nStav přenosu se nepodařilo uložit na disk. Chcete-li přenos zopakovat, nezavírejte aplikaci."
             else:
-                if self.recovery_state and self.recovery_state.get("api_url") == state.get("api_url") and self.recovery_state.get("homepage") == state.get("homepage") and self.recovery_state.get("payload") == state.get("payload"): # nepatřil mrtvý stav k právě držené záloze?
+                if (
+                    self.recovery_state
+                    and self.recovery_state.get("api_url") == state.get("api_url")
+                    and self.recovery_state.get("homepage") == state.get("homepage")
+                    and self.recovery_state.get("payload") == state.get("payload")
+                    and not state.get("persist_failed")
+                ):
                     self._clear_recovery_state()
                 if state.get("uncertain_draft_id"):
                     error_msg += f"\n\n--- STAV PŘENOSU ---\nV CMS existuje neověřený draft s ID {state['uncertain_draft_id']}. Nic nebylo přepsáno a před dalším pokusem doporučuji kontrolu v CMS."
                 elif state.get("post_uncertain"):
                     error_msg += "\n\n--- STAV PŘENOSU ---\nKvůli výpadku spojení není možné ověřit, zda byl draft v CMS vytvořen. Nic nebylo přepsáno a doporučuji kontrolu v CMS."
+                elif state.get("draft_invalidated"):
+                    error_msg += "\n\n--- STAV PŘENOSU ---\nCílový draft byl v CMS publikován, naplánován k publikaci, smazán nebo nahrazen. Automatické pokračování bylo zablokováno – zkontrolujte stav přímo v CMS."
                 else:
                     error_msg += "\n\n--- STAV PŘENOSU ---\nNový draft na serveru nebyl vytvořen, nebo rozpracovaný draft již zanikl."
         if hasattr(self, "save_warning") and self.save_warning:
@@ -586,7 +636,6 @@ class MainWindow(QMainWindow):
         self.statusBar().clearMessage()
         self.ui.search_field.clear()
         self.current_layout = layout_result
-        self._clear_recovery_state()
         self.phase1_layout = copy.deepcopy(self.current_layout)
         self.region_layouts[self.current_region] = copy.deepcopy(self.current_layout)
         other_region = "sk" if self.current_region == "cz" else "cz"
@@ -612,14 +661,18 @@ class MainWindow(QMainWindow):
                 self._token_expired_pending = False
                 QMessageBox.warning(self, "Token vypršel", "Access token vypršel, zadejte nový.")
                 if context:
-                    self._start_cms_upload(context.get("homepage"), context.get("payload"), clear_token=True, resume=bool(context.get("draft_id")))
+                    self._start_cms_upload(
+                        context.get("homepage"),
+                        context.get("payload"),
+                        clear_token=True,
+                        resume=bool(context.get("draft_id") or context.get("post_in_flight")),
+                    )
             
     def _on_load_finished(self, valid_films, category_rules, ignored_films): # Spustí se, až LoaderWorker přečte Excel
         self.statusBar().clearMessage()
         self.ui.search_field.clear()
         self.films = valid_films
         self.category_rules = category_rules
-        self._clear_recovery_state()
         self.current_layout = None
         self.phase1_layout = None
         self.region_layouts = {"cz": None, "sk": None}
@@ -659,7 +712,7 @@ class MainWindow(QMainWindow):
         self.current_token = None
         if self.current_api_url:
             save_credentials(self.current_api_url, "")
-        if state and state.get("draft_id"):
+        if isinstance(state, dict) and (state.get("draft_id") or state.get("post_in_flight")):
             self._save_recovery_state(state)
         self._token_expired_pending = True
         self._expired_upload_context = state
@@ -837,66 +890,101 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
         
+    def _has_active_recovery(self) -> bool:
+        return isinstance(self.recovery_state, dict) and bool(
+            self.recovery_state.get("draft_id") or self.recovery_state.get("post_in_flight")
+        )
+
+    def _on_worker_state_persisted(self, persisted_state: dict):
+        self.recovery_state = copy.deepcopy(persisted_state) if persisted_state else None
+
     def _save_recovery_state(self, state):
-        self.recovery_state = state
-        try:
-            APP_DIR.mkdir(parents=True, exist_ok=True) # vytvoří appdir složku filmana, případně celý strom složek, bude-li něco chybět
-            with open(self.recovery_file, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=4)
-            return True
-        except OSError:
+        if not isinstance(state, dict):
             return False
-        
+        from api_client import clean_persisted_state, save_recovery_file_atomic, is_valid_recovery_data
+        clean_state = clean_persisted_state(state)
+        try:
+            save_recovery_file_atomic(self.recovery_file, clean_state)
+            self.recovery_state = copy.deepcopy(clean_state)
+            return True
+        except (OSError, TypeError, ValueError):
+            if is_valid_recovery_data(clean_state):
+                self.recovery_state = copy.deepcopy(clean_state)
+            return False
+
     def _cleanup_download_worker(self):
         if self.sender() == self.download_worker:
             self.download_worker = None
-            
-    def _start_cms_upload(self, region, payload, clear_token: bool = False, resume: bool = False):
+
+    def _start_cms_upload(
+        self,
+        region,
+        payload,
+        clear_token: bool = False,
+        resume: bool = False,
+        discard_previous_recovery: bool = False,
+    ):
         if self.is_busy: return
-        
-        active_recovery = copy.deepcopy(self.recovery_state) if resume and isinstance(self.recovery_state, dict) else None
+
+        active_recovery = copy.deepcopy(self.recovery_state) if resume and self._has_active_recovery() else None
         if resume and not active_recovery:
             QMessageBox.warning(self, "Chyba", "Data pro dokončení přenosu nejsou k dispozici.")
             return
-        
+
         dialog = CMSDialog(self, clear_token=clear_token, region=region, recovery_state=active_recovery)
         if dialog.exec():
+            if discard_previous_recovery and not resume:
+                self._clear_recovery_state()
             self.current_api_url, self.current_token = dialog.get_data()
             if self.current_api_url and self.current_token:
                 self.save_warning = ""
                 if not save_credentials(self.current_api_url, self.current_token):
                     self.save_warning = "\n\n(Poznámka: Přístupové údaje se nepodařilo uložit na disk.)"
-                              
+
             self.statusBar().showMessage(f"Připojuji se k API: {self.current_api_url} ({region.upper()}) a odesílám {len(payload)} sekcí...", 0)
             self.set_ui_busy(True)
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             from api_client import ApiWorker
-            self.worker = ApiWorker(self.current_api_url, self.current_token, region, payload, active_recovery)
+            self.worker = ApiWorker(
+                self.current_api_url,
+                self.current_token,
+                region,
+                payload,
+                active_recovery,
+                recovery_file=self.recovery_file,
+            )
             self.worker.status_info.connect(self._on_worker_status)
+            self.worker.state_persisted.connect(self._on_worker_state_persisted)
             self.worker.success.connect(self._on_api_success)
             self.worker.error.connect(self._on_worker_error)
             self.worker.token_expired.connect(self._on_token_expired)
             self.worker.finished.connect(self._cleanup_worker)
             self.worker.finished.connect(self.worker.deleteLater)
             self.worker.start()
-    
+
     def _check_startup_recovery(self):
-        if isinstance(self.recovery_state, dict) and self.recovery_state.get("draft_id"):
+        if self._has_active_recovery() and isinstance(self.recovery_state, dict):
             region = str(self.recovery_state.get("homepage", "")).upper()
             api_url = self.recovery_state.get("api_url", "")
             source_id = self.recovery_state.get("source_id", "-")
-            draft_id = self.recovery_state.get("draft_id")
-            recovery_dialog = QMessageBox.question(self, "Dokončení přenosu", f"Chcete dokončit přerušený přenos?\n\nServer: {api_url}\nZemě: {region}\nZdrojová homepage ID: {source_id}\nDraft ID: {draft_id}", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,)
+            raw_draft = self.recovery_state.get("draft_id")
+            draft_label = str(raw_draft) if raw_draft else "nepotvrzeno (přerušeno při vytváření)"
+            recovery_dialog = QMessageBox.question(
+                self,
+                "Dokončení přenosu",
+                f"Chcete dokončit přerušený přenos?\n\nServer: {api_url}\nZemě: {region}\nZdrojová homepage ID: {source_id}\nDraft ID: {draft_label}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
             if recovery_dialog == QMessageBox.StandardButton.Yes:
                 self._start_cms_upload(self.recovery_state["homepage"], self.recovery_state["payload"], resume=True)
             else:
                 self._clear_recovery_state()
                 self.set_ui_busy(False)
-                QMessageBox.information(self, "Upozornění", f"V CMS ({api_url}) zůstal rozpracovaný draft ID: {draft_id}")
-                    
+                QMessageBox.information(self, "Upozornění", f"V CMS ({api_url}) mohl zůstat rozpracovaný draft ({draft_label}).")
+
     def _cleanup_update_checker(self):
         if self.sender() == self.update_worker:
             self.update_worker = None
-    
+
     def _on_worker_status(self, info_msg):
         self.statusBar().showMessage(info_msg, 0)
