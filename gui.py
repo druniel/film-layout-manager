@@ -13,10 +13,10 @@ from security import save_credentials, load_credentials, APP_DIR
 from workers import LoaderWorker, BuilderWorker
 from models import FilmTableModel
 from config import CURRENT_APP_VERSION, GITHUB_OWNER, GITHUB_REPO
-from updater import UpdateCheckerWorker, UpdateDownloadWorker
+from updater import UpdateCheckerWorker, UpdateDownloadWorker, verify_installer_signature
         
 class CMSDialog(QDialog):
-    def __init__(self, parent = None, clear_token: bool = False, region: str = "cz", recovery_state: dict | None = None):
+    def __init__(self, parent = None, clear_token: bool = False, region: str = "cz", payload: dict | None = None, recovery_state: dict | None = None):
         super().__init__(parent)
         self._locked_url: str | None = None
         self.setMinimumWidth(350)
@@ -34,37 +34,46 @@ class CMSDialog(QDialog):
             country_id = 60 if effective_region == "cz" else 202
             raw_draft = recovery_state.get("draft_id")
             draft_text = str(raw_draft) if raw_draft else "nepotvrzeno (přerušeno při vytváření)"
+            rec_payload = recovery_state.get("payload")
+            sec_names = list(rec_payload.keys()) if isinstance(rec_payload, dict) else []
             self.setWindowTitle("Dokončit přenos do CMS")
             self.btn_submit = QPushButton("Dokončit přenos")
             self.lbl_country = QLabel(f"{effective_region.upper()} (ID země: {country_id})")
+            self.lbl_sections = QLabel(f"{len(sec_names)} ({', '.join(sec_names)})" if sec_names else "-")
+            self.lbl_sections.setWordWrap(True)
             self.lbl_source_id = QLabel(str(recovery_state.get("source_id", "-")))
             self.lbl_draft_id = QLabel(draft_text)
             form_layout.addRow("Země:", self.lbl_country)
+            form_layout.addRow("Sekce:", self.lbl_sections)
             form_layout.addRow("Zdrojová homepage ID:", self.lbl_source_id)
             form_layout.addRow("Rozpracovaný draft ID:", self.lbl_draft_id)
             locked_url = str(recovery_state.get("api_url", "")).strip().rstrip("/")
             self._locked_url = locked_url
             self.api_url.setText(locked_url)
             self.api_url.setReadOnly(True)
-            
+
             if self.saved_credentials and not clear_token and self.saved_credentials.get("api_url", "").strip().rstrip("/") == locked_url:
                 self.input_token.setText(self.saved_credentials.get("token", ""))
             else:
                 self.input_token.setFocus()
         else:
             country_id = 60 if region == "cz" else 202
+            sec_names = list(payload.keys()) if isinstance(payload, dict) else []
             self.setWindowTitle("Odeslat do CMS")
             self.btn_submit = QPushButton("Odeslat")
             self.lbl_country = QLabel(f"{region.upper()} (ID země: {country_id})")
+            self.lbl_sections = QLabel(f"{len(sec_names)} ({', '.join(sec_names)})" if sec_names else "-")
+            self.lbl_sections.setWordWrap(True)
             form_layout.addRow("Země:", self.lbl_country)
-            
+            form_layout.addRow("Sekce:", self.lbl_sections)
+
             if self.saved_credentials:
                 self.api_url.setText(self.saved_credentials.get("api_url", ""))
                 if not clear_token:
                     self.input_token.setText(self.saved_credentials.get("token", ""))
                 else:
                     self.input_token.setFocus()
-            
+
         form_layout.addRow("API:", self.api_url)
         form_layout.addRow("Access token:", self.input_token)
         self.api_url.textEdited.connect(self.input_token.clear)
@@ -150,7 +159,8 @@ class MainWindow(QMainWindow):
         self.recovery_state = None
         self.download_worker = None
         self.progress_dialog = None
-        self.save_warning = ""
+        self._pending_update_prompt: tuple[str, str, str] | None = None
+        self._pending_install_path: str | None = None
         self._token_expired_pending = False
         self._expired_upload_context = None
         self.recovery_file = APP_DIR / "recovery_state.json" 
@@ -329,6 +339,7 @@ class MainWindow(QMainWindow):
             rec_draft = str(raw_draft) if raw_draft else "nepotvrzeno (přerušeno při vytváření)"
             done_cnt = len(self.recovery_state.get("completed_sections", []))
             total_cnt = len(self.recovery_state.get("payload", {}))
+            rec_secs = ", ".join(self.recovery_state.get("payload", {}).keys())
 
             msg_box = QMessageBox(self)
             msg_box.setWindowTitle("Rozpracovaný přenos")
@@ -337,6 +348,7 @@ class MainWindow(QMainWindow):
                 f"Existuje nedokončený přenos:\n\n"
                 f"Server: {rec_url}\n"
                 f"Země: {rec_region}\n"
+                f"Sekce ({total_cnt}): {rec_secs}\n"
                 f"Zdrojová homepage ID: {rec_source}\n"
                 f"Draft ID: {rec_draft}\n"
                 f"Hotových sekcí: {done_cnt} / {total_cnt}\n\n"
@@ -496,6 +508,8 @@ class MainWindow(QMainWindow):
             self.ui.btn_lang_collapsed.setEnabled(False)
             self.ui.search_field.setEnabled(False)
             self.ui.btn_search.setEnabled(False)
+            for cb in self.column_checkboxes:
+                cb.setEnabled(False)
         else:
             self.ui.btn_load.setEnabled(True)
             self.ui.btn_exit.setEnabled(True)
@@ -508,6 +522,8 @@ class MainWindow(QMainWindow):
             self.ui.btn_lang_collapsed.setEnabled(bool(self.films and self.category_rules))
             self.ui.search_field.setEnabled(True)
             self.ui.btn_search.setEnabled(True)
+            for cb in self.column_checkboxes:
+                cb.setEnabled(True)
                 
     def closeEvent(self, event): # Pokud aplikace zrovna pracuje na pozadí, nezavře se
         if getattr(self, "is_busy", False):
@@ -536,6 +552,7 @@ class MainWindow(QMainWindow):
             super().closeEvent(event)
             
     def download_and_install_update(self, download_url): # stahování a instalace aktualizace
+        if self.is_busy: return
         self.progress_dialog = QProgressDialog("Stahuji aktualizaci...", "Zrušit", 0, 100, self)
         self.progress_dialog.setWindowTitle("Aktualizace")
         self.progress_dialog.setWindowModality(Qt.WindowModality.WindowModal) # Zablokuje klikání do hlavní aplikace
@@ -576,36 +593,73 @@ class MainWindow(QMainWindow):
             self.table_model.update_data(self.current_layout.result_table)
         self.statusBar().showMessage(self.current_layout.message, 5000)
                 
-    def _on_worker_error(self, error_msg, state = None): # Zpracování VŠECH CHYB, které přijdou z vláken (načítání, výpočet, i API komunikace)
+    def _format_transfer_state_note(self, state: dict) -> tuple[str, bool]:
+        draft_id = state.get("draft_id")
+        done_count = len(state.get("completed_sections", []))
+        total_count = len(state.get("payload", {}))
+
+        if state.get("preserve_recovery"):
+            return (
+                "Stav: Neodesláno.\nObnova přenosu byla zastavena před zápisem na server. Původní rozpracovaný stav zůstal zachován.",
+                False,
+            )
+        if (draft_id or state.get("post_in_flight")) and state.get("conflict_detected"):
+            return (
+                f"Stav: Stav se změnil v CMS (zjištěn konflikt).\n"
+                f"Draft ID: {draft_id} | Potvrzených sekcí před zastavením: {done_count} z {total_count}.\n"
+                f"Další zápis byl zastaven, aby nedošlo k přepsání úprav jiného editora. Zkontrolujte draft přímo v CMS.",
+                True,
+            )
+        if draft_id and state.get("in_flight_section"):
+            return (
+                f"Stav: Částečně dokončeno – výsledek posledního zápisu se nepodařilo ověřit.\n"
+                f"Draft ID: {draft_id} | Potvrzených sekcí: {done_count} z {total_count} "
+                f"(u sekce ID {state['in_flight_section']} vypadlo spojení před potvrzením odpovědi).\n"
+                f"Při volbě 'Dokončit přenos' aplikace nejprve provede kontrolní čtení v CMS.",
+                True,
+            )
+        if draft_id:
+            return (
+                f"Stav: Částečně dokončeno.\n"
+                f"Draft ID: {draft_id} | Potvrzených sekcí: {done_count} z {total_count}.\n"
+                f"Rozpracovaný stav je uložen. Po vyřešení příčiny chyby můžete pokračovat volbou 'Dokončit přenos'.",
+                True,
+            )
+        if state.get("post_in_flight"):
+            return (
+                "Stav: Výsledek se nepodařilo ověřit.\n"
+                "Přenos byl přerušen během vytváření draftu a kvůli nedostupnosti serveru zatím nelze potvrdit, zda draft v CMS vznikl.\n"
+                "Záznam o záměru byl zachován – při dalším pokusu o dokončení aplikace nejprve provede kontrolní čtení.",
+                True,
+            )
+        return ("", False)
+
+    def _format_terminal_state_note(self, state: dict) -> str:
+        if state.get("uncertain_draft_id"):
+            return (
+                f"Stav: Výsledek se nepodařilo ověřit.\n"
+                f"V CMS existuje neověřený draft s ID {state['uncertain_draft_id']}. Nebyl proveden žádný zápis do sekcí – zkontrolujte stav přímo v CMS."
+            )
+        if state.get("post_uncertain"):
+            return (
+                "Stav: Výsledek se nepodařilo ověřit.\n"
+                "Kvůli výpadku spojení nebylo možné potvrdit, zda byl draft v CMS vytvořen. Před dalším pokusem zkontrolujte stav v CMS."
+            )
+        if state.get("draft_invalidated"):
+            return (
+                "Stav: Stav se změnil v CMS.\n"
+                "Cílový draft byl v CMS publikován, naplánován k publikaci, smazán nebo nahrazen. Automatické pokračování bylo zablokováno – zkontrolujte stav přímo v CMS."
+            )
+        return "Stav: Neodesláno.\nNa serveru nebyl vytvořen nový draft ani proveden žádný zápis."
+
+    def _on_worker_error(self, error_msg, state = None):
         self.statusBar().clearMessage()
-        
-        if state:
-            draft_id = state.get("draft_id")
-            if state.get("preserve_recovery"):
-                error_msg += "\n\n--- STAV PŘENOSU ---\nObnova přenosu byla zastavena bez zápisu na server. Původní rozpracovaný stav zůstal zachován."
-            elif (draft_id or state.get("post_in_flight")) and state.get("conflict_detected"):
-                done_count = len(state.get("completed_sections", []))
-                error_msg += (
-                    f"\n\n--- STAV PŘENOSU ---\n"
-                    f"U rozpracovaného draftu ID {draft_id} byl zjištěn konflikt změn v CMS (hotových sekcí: {done_count}).\n"
-                    f"Další zápis byl zastaven, aby nedošlo k přepsání úprav jiného editora. "
-                    f"Vraťte kolidující změnu v CMS zpět pro 'Dokončit přenos', nebo draft v CMS ručně dořešte a zvolte 'Nový přenos'."
-                )
-                if not self._save_recovery_state(state):
-                    error_msg += "\n\nStav přenosu se nepodařilo uložit na disk. Chcete-li přenos zopakovat, nezavírejte aplikaci."
-            elif draft_id:
-                draft_text = f"Draft ID {draft_id} je již vytvořen."
-                done_count = len(state.get("completed_sections", []))
-                error_msg += f"\n\n--- STAV PŘENOSU ---\n{draft_text}\nHotových sekcí: {done_count}\n\nMůžete bezpečně kliknout na 'Odeslat' znovu, aplikace naváže tam, kde skončila."
-                if not self._save_recovery_state(state):
-                    error_msg += "\n\nStav přenosu se nepodařilo uložit na disk. Chcete-li přenos zopakovat, nezavírejte aplikaci."
-            elif state.get("post_in_flight"):
-                error_msg += (
-                    "\n\n--- STAV PŘENOSU ---\n"
-                    "Přenos byl přerušen během vytváření draftu a stav v CMS zatím nešlo ověřit. "
-                    "Záznam o záměru byl zachován – při dalším pokusu o dokončení aplikace nejprve provede kontrolní čtení."
-                )
-                if not self._save_recovery_state(state):
+
+        if isinstance(state, dict) and state:
+            note, should_persist = self._format_transfer_state_note(state)
+            if note:
+                error_msg += f"\n\n--- STAV PŘENOSU ---\n{note}"
+                if should_persist and not self._save_recovery_state(state):
                     error_msg += "\n\nStav přenosu se nepodařilo uložit na disk. Chcete-li přenos zopakovat, nezavírejte aplikaci."
             else:
                 if (
@@ -616,17 +670,8 @@ class MainWindow(QMainWindow):
                     and not state.get("persist_failed")
                 ):
                     self._clear_recovery_state()
-                if state.get("uncertain_draft_id"):
-                    error_msg += f"\n\n--- STAV PŘENOSU ---\nV CMS existuje neověřený draft s ID {state['uncertain_draft_id']}. Nic nebylo přepsáno a před dalším pokusem doporučuji kontrolu v CMS."
-                elif state.get("post_uncertain"):
-                    error_msg += "\n\n--- STAV PŘENOSU ---\nKvůli výpadku spojení není možné ověřit, zda byl draft v CMS vytvořen. Nic nebylo přepsáno a doporučuji kontrolu v CMS."
-                elif state.get("draft_invalidated"):
-                    error_msg += "\n\n--- STAV PŘENOSU ---\nCílový draft byl v CMS publikován, naplánován k publikaci, smazán nebo nahrazen. Automatické pokračování bylo zablokováno – zkontrolujte stav přímo v CMS."
-                else:
-                    error_msg += "\n\n--- STAV PŘENOSU ---\nNový draft na serveru nebyl vytvořen, nebo rozpracovaný draft již zanikl."
-        if hasattr(self, "save_warning") and self.save_warning:
-            error_msg += self.save_warning
-            self.save_warning = ""
+                error_msg += f"\n\n--- STAV PŘENOSU ---\n{self._format_terminal_state_note(state)}"
+
         QApplication.restoreOverrideCursor()
         self.set_ui_busy(False)
         QMessageBox.critical(self, "Chyba", error_msg)
@@ -667,6 +712,22 @@ class MainWindow(QMainWindow):
                         clear_token=True,
                         resume=bool(context.get("draft_id") or context.get("post_in_flight")),
                     )
+            if not self.is_busy:
+                if self._pending_install_path:
+                    pending_path = self._pending_install_path
+                    self._pending_install_path = None
+                    confirm_install = QMessageBox.question(
+                        self,
+                        "Instalace aktualizace",
+                        "Stažená aktualizace je připravena k instalaci. Chcete nyní ukončit aplikaci a aktualizaci nainstalovat?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    )
+                    if confirm_install == QMessageBox.StandardButton.Yes and not self.is_busy:
+                        self._on_download_finished(pending_path)
+                elif self._pending_update_prompt:
+                    ver, url, msg = self._pending_update_prompt
+                    self._pending_update_prompt = None
+                    self._on_update_available(ver, url, msg)
             
     def _on_load_finished(self, valid_films, category_rules, ignored_films): # Spustí se, až LoaderWorker přečte Excel
         self.statusBar().clearMessage()
@@ -700,18 +761,20 @@ class MainWindow(QMainWindow):
     def _on_api_success(self, message):
         self.statusBar().clearMessage()
         self._clear_recovery_state()
-        if hasattr(self, "save_warning") and self.save_warning:
-            message += self.save_warning
-            self.save_warning = ""
+        if self.current_api_url and self.current_token:
+            if not save_credentials(self.current_api_url, self.current_token):
+                message += "\n\n(Poznámka: Přístupové údaje se nepodařilo uložit na disk.)"
         QApplication.restoreOverrideCursor()
         self.set_ui_busy(False)
         QMessageBox.information(self, "Hotovo", message)
-        
+
     def _on_token_expired(self, state):
         self.statusBar().clearMessage()
         self.current_token = None
         if self.current_api_url:
-            save_credentials(self.current_api_url, "")
+            saved = load_credentials()
+            if saved and saved.get("api_url", "").strip().rstrip("/") == self.current_api_url:
+                save_credentials(self.current_api_url, "")
         if isinstance(state, dict) and (state.get("draft_id") or state.get("post_in_flight")):
             self._save_recovery_state(state)
         self._token_expired_pending = True
@@ -803,7 +866,7 @@ class MainWindow(QMainWindow):
                     replacement = None
                     for f in valid_films:
                         f_title_lower = " ".join(f.title.lower().split())
-                        if f_title_lower in [target_1, target_2, target_3, target_4]:
+                        if f_title_lower in [base_title, target_1, target_2, target_3, target_4]:
                             replacement = f
                             break
                         
@@ -851,19 +914,31 @@ class MainWindow(QMainWindow):
             return
         self._original_mouse_press(event) # umožní psát
         
-    def _on_update_available(self, new_version, download_url, message): # zeptá se uživatele co dál, pokud najde aktualizaci
+    def _on_update_available(self, new_version, download_url, message):
+        if self.is_busy:
+            self._pending_update_prompt = (new_version, download_url, message)
+            return
         update_dialog = QMessageBox.question(self, "Dostupná aktualizace", message, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        
+
         if update_dialog == QMessageBox.StandardButton.Yes:
+            if self.is_busy:
+                self._pending_update_prompt = (new_version, download_url, message)
+                return
             self.download_and_install_update(download_url)
-            
-    def _on_download_finished(self, file_path): # soubor stažen, uklidí gui a zapíná instalátor
-        if self.download_worker and self.download_worker._is_cancelled: return # pojistka aby se instalace nespustila za žádný okolností pokud uživatel klikne na zrušení
+
+    def _on_download_finished(self, file_path):
+        if self.download_worker and self.download_worker._is_cancelled:
+            return
         self._cleanup_update_process()
-        
+        if self.is_busy:
+            self._pending_install_path = file_path
+            self.statusBar().showMessage("Aktualizace je stažena a nabídne se po dokončení běžící operace.", 0)
+            return
+
         try:
-            subprocess.Popen([file_path, "/SILENT"]) # spustí instalaci, u Inno Setup, parametr /SILENT provede aktualizaci automaticky
-            QApplication.quit() # vypne aplikaci, aby mohla být přeinstalována
+            verify_installer_signature(file_path)
+            subprocess.Popen([file_path, "/SILENT"])
+            QApplication.quit()
         except Exception as e:
             QMessageBox.critical(self, "Chyba", f"Nepodařilo se spustit instalátor: {str(e)}")
             
@@ -931,15 +1006,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Chyba", "Data pro dokončení přenosu nejsou k dispozici.")
             return
 
-        dialog = CMSDialog(self, clear_token=clear_token, region=region, recovery_state=active_recovery)
+        dialog = CMSDialog(self, clear_token=clear_token, region=region, payload=payload, recovery_state=active_recovery)
         if dialog.exec():
             if discard_previous_recovery and not resume:
                 self._clear_recovery_state()
             self.current_api_url, self.current_token = dialog.get_data()
-            if self.current_api_url and self.current_token:
-                self.save_warning = ""
-                if not save_credentials(self.current_api_url, self.current_token):
-                    self.save_warning = "\n\n(Poznámka: Přístupové údaje se nepodařilo uložit na disk.)"
 
             self.statusBar().showMessage(f"Připojuji se k API: {self.current_api_url} ({region.upper()}) a odesílám {len(payload)} sekcí...", 0)
             self.set_ui_busy(True)
@@ -969,10 +1040,12 @@ class MainWindow(QMainWindow):
             source_id = self.recovery_state.get("source_id", "-")
             raw_draft = self.recovery_state.get("draft_id")
             draft_label = str(raw_draft) if raw_draft else "nepotvrzeno (přerušeno při vytváření)"
+            rec_payload = self.recovery_state.get("payload", {})
+            secs_label = ", ".join(rec_payload.keys()) if isinstance(rec_payload, dict) else "-"
             recovery_dialog = QMessageBox.question(
                 self,
                 "Dokončení přenosu",
-                f"Chcete dokončit přerušený přenos?\n\nServer: {api_url}\nZemě: {region}\nZdrojová homepage ID: {source_id}\nDraft ID: {draft_label}",
+                f"Chcete dokončit přerušený přenos?\n\nServer: {api_url}\nZemě: {region}\nSekce: {secs_label}\nZdrojová homepage ID: {source_id}\nDraft ID: {draft_label}",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if recovery_dialog == QMessageBox.StandardButton.Yes:

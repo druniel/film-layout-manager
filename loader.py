@@ -43,7 +43,7 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
     ignored_films = []
     valid_films = []
     seen_ids = set()
-    seen_titles = set()
+    seen_titles_by_region: dict[str, set[str]] = {"cz": set(), "sk": set()}
     required_cols = {'ID', 'Film', 'Priorita'}
     capacity_exceptions = {"Plná velikost 1": 1, "Plná velikost 2": 1, "Plná velikost 3": 1, "Náš výběr": 5}
     
@@ -78,9 +78,6 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
         
         raw_title = str(raw_title_val).strip()
         title_cf = raw_title.casefold() #casefold je agresivnější varianta lower(), prostě převede znaky na lowercase
-        if title_cf in seen_titles:
-            ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - Duplicitní název filmu.")
-            continue
         
         raw_id = row["ID_num"]
         if pd.api.types.is_bool(row["ID"]) or pd.isna(raw_id) or math.isinf(raw_id) or not float(raw_id).is_integer() or raw_id <= 0:
@@ -105,12 +102,19 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
             ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - {str(e)}")
             continue
         
+        overlapping_regions = [reg for reg in film_region if title_cf in seen_titles_by_region[reg]]
+        if overlapping_regions:
+            reg_label = ", ".join(r.upper() for r in overlapping_regions)
+            ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - Duplicitní název filmu pro region {reg_label}.")
+            continue
+        
         film_cats = get_movie_categories(row, categories, excel_row, raw_title, ignored_films)
         if film_cats is None:
             continue
         
         seen_ids.add(film_id)
-        seen_titles.add(title_cf)
+        for reg in film_region:
+            seen_titles_by_region[reg].add(title_cf)
         new_film = dt.Film(id = film_id, title = raw_title, priority = priority, categories = film_cats, region = film_region)
         valid_films.append(new_film)
         
