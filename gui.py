@@ -1,7 +1,6 @@
 from PySide6.QtWidgets import QMainWindow, QMessageBox, QFileDialog, QHeaderView, QApplication, QCheckBox, QDialog, QVBoxLayout, QFormLayout, QPushButton, QLineEdit, QProgressDialog, QLabel
 from PySide6.QtCore import Qt, QSize, QItemSelectionModel, QThread, QTimer, QEvent
-from PySide6.QtGui import QShortcut, QKeySequence
-import qtawesome as qta
+from PySide6.QtGui import QShortcut, QKeySequence, QIcon
 import copy
 import json
 import unicodedata
@@ -9,11 +8,17 @@ import subprocess
 from urllib.parse import urlparse
 import data_types as dt
 from ui_main import Ui_MainWindow
+from utils import get_resource_path
 from security import save_credentials, load_credentials, APP_DIR
 from workers import LoaderWorker, BuilderWorker
 from models import FilmTableModel
 from config import CURRENT_APP_VERSION, GITHUB_OWNER, GITHUB_REPO
 from updater import UpdateCheckerWorker, UpdateDownloadWorker, verify_installer_signature
+
+def _load_icon(name: str) -> QIcon:
+    icon = QIcon(get_resource_path(f"img/icons/{name}.svg"))
+    icon.addFile(get_resource_path(f"img/icons/{name}_disabled.svg"), QSize(), QIcon.Mode.Disabled)
+    return icon
         
 class CMSDialog(QDialog):
     def __init__(self, parent = None, clear_token: bool = False, region: str = "cz", payload: dict | None = None, recovery_state: dict | None = None):
@@ -157,6 +162,7 @@ class MainWindow(QMainWindow):
         self.current_token = None
         self.current_region = "cz"
         self.recovery_state = None
+        self.update_worker: UpdateCheckerWorker | None = None
         self.download_worker = None
         self.progress_dialog = None
         self._pending_update_prompt: tuple[str, str, str] | None = None
@@ -176,24 +182,21 @@ class MainWindow(QMainWindow):
                     self._clear_recovery_state()
             except Exception:
                 self._clear_recovery_state()
-            
-        self.update_worker = UpdateCheckerWorker(CURRENT_APP_VERSION, GITHUB_OWNER, GITHUB_REPO)
-        self.update_worker.update_available.connect(self._on_update_available)
-        self.update_worker.finished.connect(self._cleanup_update_checker)
-        self.update_worker.finished.connect(self.update_worker.deleteLater)
-        self.update_worker.start()
+        
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self) # načte design z ui_main.py
         self.setWindowTitle("Filmana - generátor rozvržení filmů")
         self.ui.tableView.verticalHeader().setVisible(False)
-        self.ui.btn_menu.setIcon(qta.icon('fa5s.bars', color='white'))
-        self.ui.btn_load.setIcon(qta.icon('fa5s.folder-open', color='white'))
-        self.ui.btn_create.setIcon(qta.icon('fa5s.star', color='white', color_disabled='gray'))
-        self.ui.btn_rebuffer.setIcon(qta.icon('fa5s.puzzle-piece', color='white', color_disabled='gray'))
-        self.ui.btn_reset.setIcon(qta.icon('fa5s.sync-alt', color='white', color_disabled='gray'))
-        self.ui.btn_send.setIcon(qta.icon('fa5s.cloud-upload-alt', color='white', color_disabled='gray'))
-        self.ui.btn_search.setIcon(qta.icon('fa5s.search', color='white', color_disabled='gray'))
-        self.ui.btn_exit.setIcon(qta.icon('fa5s.times', color='white'))
+        self._icon_bars = _load_icon("bars")
+        self._icon_chevron_left = _load_icon("chevron-left")
+        self.ui.btn_menu.setIcon(self._icon_bars)
+        self.ui.btn_load.setIcon(_load_icon('folder-open'))
+        self.ui.btn_create.setIcon(_load_icon('star'))
+        self.ui.btn_rebuffer.setIcon(_load_icon('puzzle-piece'))
+        self.ui.btn_reset.setIcon(_load_icon('sync-alt'))
+        self.ui.btn_send.setIcon(_load_icon('cloud-upload-alt'))
+        self.ui.btn_search.setIcon(_load_icon('search'))
+        self.ui.btn_exit.setIcon(_load_icon('times'))
         self.ui.search_field.setStyleSheet(self.STYLE_SEARCH_FIELD_STATIC)
         self.ui.tableView.setStyleSheet("QHeaderView::section {font-weight: bold; font-size: 14px;}")
         self.ui.tableView.setWordWrap(True)
@@ -222,6 +225,7 @@ class MainWindow(QMainWindow):
         self._apply_menu_state()
         self.set_ui_busy(False) # povypíná tlačítka, protože zatím nemáme data
         QTimer.singleShot(100, self._check_startup_recovery) # počká s případným zobrazením dotazu na dokončení přerušeného přenosu až se appka načte
+        QTimer.singleShot(500, self._start_update_check)
         
     def switch_region(self, new_region):
         if self.is_busy or self.current_region == new_region:
@@ -789,7 +793,7 @@ class MainWindow(QMainWindow):
             self.ui.frame.setStyleSheet(self.STYLE_EXPANDED)
             for btn in buttons:
                 btn.setIconSize(QSize(20, 20))
-            self.ui.btn_menu.setIcon(qta.icon('fa5s.chevron-left', color='white'))
+            self.ui.btn_menu.setIcon(self._icon_chevron_left)
             self.ui.btn_menu.setText("  Skrýt menu")
             self.ui.btn_exit.setText("  Zavřít aplikaci")
             self.ui.btn_create.show()
@@ -812,7 +816,7 @@ class MainWindow(QMainWindow):
             self.ui.frame.setStyleSheet(self.STYLE_COLLAPSED)
             for btn in buttons:
                 btn.setIconSize(QSize(30, 30))
-            self.ui.btn_menu.setIcon(qta.icon('fa5s.bars', color='white'))
+            self.ui.btn_menu.setIcon(self._icon_bars)
             self.ui.btn_menu.setText("")
             self.ui.btn_exit.setText("")
             self.ui.btn_create.hide()
@@ -1054,6 +1058,14 @@ class MainWindow(QMainWindow):
                 self._clear_recovery_state()
                 self.set_ui_busy(False)
                 QMessageBox.information(self, "Upozornění", f"V CMS ({api_url}) mohl zůstat rozpracovaný draft ({draft_label}).")
+                
+    def _start_update_check(self):
+        if not self.isVisible(): return # kdyby uživatel okno zavřel v prvních milisekundách, kontrola se ani nespustí
+        self.update_worker = UpdateCheckerWorker(CURRENT_APP_VERSION, GITHUB_OWNER, GITHUB_REPO)
+        self.update_worker.update_available.connect(self._on_update_available)
+        self.update_worker.finished.connect(self._cleanup_update_checker)
+        self.update_worker.finished.connect(self.update_worker.deleteLater)
+        self.update_worker.start()
 
     def _cleanup_update_checker(self):
         if self.sender() == self.update_worker:

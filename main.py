@@ -1,9 +1,6 @@
 import sys
 from PySide6.QtWidgets import QApplication, QSplashScreen, QProgressBar
 from PySide6.QtGui import QIcon, QPixmap
-from PySide6.QtCore import Qt
-import qdarktheme
-from gui import MainWindow
 from utils import get_resource_path
 
 class CustomSplashScreen(QSplashScreen):
@@ -24,13 +21,14 @@ class CustomSplashScreen(QSplashScreen):
 def main():
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(get_resource_path("img/filmana-layout-dark-tile.ico")))
-    app.setStyleSheet(qdarktheme.load_stylesheet("dark"))
     splash = CustomSplashScreen(get_resource_path("img/splash_400.png"))
     splash.show()
-    splash.update_progress(10)
-    splash.update_progress(30)
-    splash.update_progress(50)
-    splash.update_progress(80)
+    splash.update_progress(15)
+    import qdarktheme
+    app.setStyleSheet(qdarktheme.load_stylesheet("dark"))
+    splash.update_progress(40)
+    from gui import MainWindow
+    splash.update_progress(75)
     window = MainWindow()
     splash.update_progress(100)
     window.showMaximized()

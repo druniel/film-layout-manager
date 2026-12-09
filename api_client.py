@@ -127,6 +127,7 @@ class ApiWorker(QThread):
         self.recovery_input = copy.deepcopy(recovery_state)
         self.recovery_file = Path(recovery_file) if recovery_file is not None else (security.APP_DIR / "recovery_state.json")
         self._last_etag: str | None = None
+        self._session: requests.Session | None = None
         self.state: dict[str, Any]
         if not self.is_recovery:
             self.state = {
@@ -676,7 +677,7 @@ class ApiWorker(QThread):
     def _make_request(self, method: str, endpoint: str, retry: bool = True, before_retry = None, **kwargs):
         url = f"{self.api_url}{endpoint}"
         
-        if "headers" not in kwargs:
+        if self._session is None and "headers" not in kwargs:
             kwargs["headers"] = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json", "Accept-Language": "cs"}
             
         max_retries = 3 if retry else 1
@@ -689,7 +690,8 @@ class ApiWorker(QThread):
                 except _PutAlreadyApplied:
                     return {}
             try:
-                response = requests.request(method, url, timeout = 10, **kwargs)
+                requester = self._session if self._session is not None else requests
+                response = requester.request(method, url, timeout = 10, **kwargs)
                 response.raise_for_status()
                 self._last_etag = response.headers.get("ETag")
                 return response.json()
@@ -1266,6 +1268,8 @@ class ApiWorker(QThread):
             if self.is_recovery:
                 self._init_recovery_state()
             country_id = self._validate_payload_and_country()
+            self._session = requests.Session()
+            self._session.headers.update({"Authorization": f"Bearer {self.token}", "Content-Type": "application/json", "Accept-Language": "cs"})
             if not self.is_recovery:
                 template_by_cat, draft_sections_by_id = self._setup_new_draft(country_id)
             else:
@@ -1286,3 +1290,7 @@ class ApiWorker(QThread):
             self.token_expired.emit(self.state)
         except Exception as e:
             self.error.emit(str(e), self.state)
+        finally:
+            if self._session is not None:
+                self._session.close()
+                self._session = None

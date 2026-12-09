@@ -1,30 +1,91 @@
-import pandas as pd
-import data_types as dt
+import openpyxl
 import random
 import math
+import data_types as dt
 
-def get_movie_categories(row, categories, excel_row, display_title, ignored_films) -> tuple[str, ...] | None:
+def _is_empty_cell(val) -> bool: # náhrada za pd.isna()
+    if val is None or val == "" or (isinstance(val, float) and math.isnan(val)):
+        return True
+    return False
+
+def _get_cell(row_values: tuple, idx: int | None): # bezpečné čtení buňky v řádku
+    if idx is None or idx >= len(row_values):
+        return None
+    return row_values[idx]
+    
+def _parse_exact_int(val) -> int | None: # náhrada za pd.to_numeric, převádí id a prioritu na čísla
+    if isinstance(val, bool) or val is None:
+        return None
+    elif isinstance(val, int):
+        return val
+    elif isinstance(val, float) and not (math.isnan(val) or math.isinf(val)) and val.is_integer():
+        return int(val)
+    elif isinstance(val, str):
+        text = val.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            try:
+                num = float(text)
+            except ValueError:
+                return None
+            if math.isnan(num) or math.isinf(num) or not num.is_integer():
+                return None
+            return int(num)
+    else:
+        return None
+
+def get_movie_categories(row_values: tuple, cat_indices: list[tuple[str, int]], excel_row, display_title, ignored_films) -> tuple[str, ...] | None:
     valid_cats = []
     truthy = {"true", "1", "1.0", "ano", "yes", "x", "y"}
     falsy = {"false", "0", "0.0", "ne", "no", "nan", "", "none", "n"}
     
-    for cat in categories:
-        val = str(row[cat]).strip().lower() #pandas row vidí kromě samotného řádku i hlavičky, takže se dá použít jméno kategorie
+    for cat, col_idx in cat_indices:
+        raw_val = _get_cell(row_values, col_idx)
+        if _is_empty_cell(raw_val):
+            val = ""
+        else:
+            val = str(raw_val).strip().lower()
         
         if val in truthy:
             valid_cats.append(cat)
         elif val not in falsy:
-            ignored_films.append(f"Řádek {excel_row}: '{display_title}' - Neplatná hodnota '{row[cat]}' v kategorii '{cat}'.")
+            ignored_films.append(f"Řádek {excel_row}: '{display_title}' - Neplatná hodnota '{raw_val}' v kategorii '{cat}'.")
             return None # jakmile narazí na neplatnou hodnotu, ukončí celou funkci
+        
     return tuple(valid_cats) #list s kategoriemi, do kterých daný film patří
 
-def get_all_category_names(df) -> list[str]: #vrátí hlavičku pokud není označená jako id filmu nebo priorita; tedy vrátí jen kategorie
-    return [col for col in df.columns if col not in {"ID", "Film", "Priorita", "Dostupnost"} and not str(col).startswith("Unnamed:") and str(col).strip()]
+def parse_headers(header_row: tuple | None) -> tuple[dict[str, int], list[str]]:
+    required_cols = {'ID', 'Film', 'Priorita'}
+    col_indices: dict[str, int] = {}
+    
+    if header_row is not None:
+        for idx, col in enumerate(header_row):
+            if col is None or isinstance(col, bool):
+                continue
+            col_name = str(col)
+            if col_name.strip() == "" or col_name.startswith("Unnamed:"):
+                continue
+            if col_name in col_indices:
+                raise ValueError("Některé sloupce mají duplicitní názvy.")
+            col_indices[col_name] = idx
+            
+    if not required_cols.issubset(col_indices):  
+        missing_cols = required_cols - set(col_indices)
+        missing_str = ", ".join(missing_cols)
+        raise ValueError(f"Vybraná databáze neobsahuje povinné sloupce. Chybí: {missing_str}")
+    
+    categories = [cat for cat in col_indices if cat not in required_cols and cat != "Dostupnost"]
+    if not categories:
+        raise ValueError("Databáze neobsahuje žádné sloupce s kategoriemi.")
+    return col_indices, categories
 
 def parse_region(val) -> tuple[str, ...]:
-    if pd.api.types.is_bool(val):
+    if isinstance(val, bool):
         raise ValueError(f"Neplatná hodnota '{val}' ve sloupci 'Dostupnost'. Očekává se 'cz', 'sk', 'cz, sk' nebo prázdná hodnota.")
-    if pd.isna(val):
+    if _is_empty_cell(val):
         return ("cz", "sk")
     
     cleaned_val = str(val).strip().lower()
@@ -44,79 +105,75 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
     valid_films = []
     seen_ids = set()
     seen_titles_by_region: dict[str, set[str]] = {"cz": set(), "sk": set()}
-    required_cols = {'ID', 'Film', 'Priorita'}
+    
     capacity_exceptions = {"Plná velikost 1": 1, "Plná velikost 2": 1, "Plná velikost 3": 1, "Náš výběr": 5}
     
     try:
-        df = pd.read_excel(file_path, header=0, dtype=object)
+        wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
     except Exception as e:
         raise ValueError("Vybraný soubor nelze načíst. Ujistěte se, že jde o platnou databázi filmů ve formátu Excel.")
-        
-    if not required_cols.issubset(df.columns):
-        missing_cols = required_cols - set(df.columns)
-        missing_str = ", ".join(missing_cols)
-        raise ValueError(f"Vybraná databáze neobsahuje povinné sloupce. Chybí: {missing_str}")
-    if "Dostupnost" not in df.columns:
-        df["Dostupnost"] = pd.NA
     
-    categories = get_all_category_names(df)
-    if not categories:
-        raise ValueError("Databáze neobsahuje žádné sloupce s kategoriemi.")
-        
-    df["_excel_row"] = df.index + 2 # Uloží původní čísla řádků z Excelu pro chybové hlášky, hlavička = +1 a pandas začíná na 0 takže další +1; vytváří nový pomocný sloupec
-    df = df.dropna(how='all', subset=['ID', 'Film', 'Priorita']) # vyhodí prázdné řádky, resp ty, které nemají vyplněné žádné udaje u id film a priorita
-    df["ID_num"] = pd.to_numeric(df["ID"], errors='coerce') #převádí první sloupec s prioritami na čísla a nečíselné hodnoty na NaN; vytváří nový pomocný sloupec
-    df["Priorita_num"] = pd.to_numeric(df["Priorita"], errors='coerce') #vytváří nový pomocný sloupec
+    try:
+        ws = wb.active
+        if ws is None: raise ValueError("Vybraný soubor neobsahuje žádný aktivní list.")
+        rows_iter = ws.iter_rows(values_only=True)
+        col_indices, categories = parse_headers(next(rows_iter, None))
+        id_idx = col_indices["ID"]
+        film_idx = col_indices["Film"]
+        prio_idx = col_indices["Priorita"]
+        reg_idx = col_indices.get("Dostupnost")
+        cat_indices = [(cat, col_indices[cat]) for cat in categories]
     
-    for _, row in df.iterrows():
-        excel_row = row["_excel_row"]
+        for excel_row, row_values in enumerate(rows_iter, start=2): # začíná se na 2. řádku, protože 1. je hlavička
+            raw_id_val = _get_cell(row_values, id_idx)
+            raw_title_val = _get_cell(row_values, film_idx)
+            raw_prio_val = _get_cell(row_values, prio_idx)
         
-        raw_title_val = row["Film"]
-        if pd.isna(raw_title_val) or not str(raw_title_val).strip() or str(raw_title_val).strip().lower() == "nan" or pd.api.types.is_bool(raw_title_val):
-            ignored_films.append(f"Řádek {excel_row}: Chybí název filmu.")
-            continue
+            if _is_empty_cell(raw_id_val) and _is_empty_cell(raw_title_val) and _is_empty_cell(raw_prio_val):
+                continue
+            if _is_empty_cell(raw_title_val) or not str(raw_title_val).strip() or str(raw_title_val).strip().lower() == "nan" or isinstance(raw_title_val, bool):
+                ignored_films.append(f"Řádek {excel_row}: Chybí název filmu.")
+                continue
         
-        raw_title = str(raw_title_val).strip()
-        title_cf = raw_title.casefold() #casefold je agresivnější varianta lower(), prostě převede znaky na lowercase
+            raw_title = str(raw_title_val).strip()
+            title_cf = raw_title.casefold() #casefold je agresivnější varianta lower(), prostě převede znaky na lowercase
         
-        raw_id = row["ID_num"]
-        if pd.api.types.is_bool(row["ID"]) or pd.isna(raw_id) or math.isinf(raw_id) or not float(raw_id).is_integer() or raw_id <= 0:
-            ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - ID musí být platné kladné celé číslo.")
-            continue
+            film_id = _parse_exact_int(raw_id_val)
+            if film_id is None or film_id <= 0:
+                ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - ID musí být platné kladné celé číslo.")
+                continue
+            if film_id in seen_ids:
+                ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - Duplicitní ID ({film_id}).")
+                continue
         
-        film_id = int(raw_id)
-        if film_id in seen_ids:
-            ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - Duplicitní ID ({film_id}).")
-            continue
+            priority = _parse_exact_int(raw_prio_val)
+            if priority is None or not (1 <= priority <= 4):
+                ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - Priorita musí být celé číslo v rozsahu 1-4.")
+                continue
         
-        raw_priority = row["Priorita_num"]
-        if pd.api.types.is_bool(row["Priorita"]) or pd.isna(raw_priority) or math.isinf(raw_priority) or not float(raw_priority).is_integer() or not (1 <= raw_priority <= 4):
-            ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - Priorita musí být celé číslo v rozsahu 1-4.")
-            continue
+            try:
+                film_region = parse_region(_get_cell(row_values, reg_idx))
+            except ValueError as e:
+                ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - {str(e)}")
+                continue
         
-        priority = int(raw_priority)
+            overlapping_regions = [reg for reg in film_region if title_cf in seen_titles_by_region[reg]]
+            if overlapping_regions:
+                reg_label = ", ".join(r.upper() for r in overlapping_regions)
+                ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - Duplicitní název filmu pro region {reg_label}.")
+                continue
         
-        try:
-            film_region = parse_region(row["Dostupnost"])
-        except ValueError as e:
-            ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - {str(e)}")
-            continue
+            film_cats = get_movie_categories(row_values, cat_indices, excel_row, raw_title, ignored_films)
+            if film_cats is None:
+                continue
         
-        overlapping_regions = [reg for reg in film_region if title_cf in seen_titles_by_region[reg]]
-        if overlapping_regions:
-            reg_label = ", ".join(r.upper() for r in overlapping_regions)
-            ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - Duplicitní název filmu pro region {reg_label}.")
-            continue
-        
-        film_cats = get_movie_categories(row, categories, excel_row, raw_title, ignored_films)
-        if film_cats is None:
-            continue
-        
-        seen_ids.add(film_id)
-        for reg in film_region:
-            seen_titles_by_region[reg].add(title_cf)
-        new_film = dt.Film(id = film_id, title = raw_title, priority = priority, categories = film_cats, region = film_region)
-        valid_films.append(new_film)
+            seen_ids.add(film_id)
+            for reg in film_region:
+                seen_titles_by_region[reg].add(title_cf)
+            new_film = dt.Film(id = film_id, title = raw_title, priority = priority, categories = film_cats, region = film_region)
+            valid_films.append(new_film)
+    finally:
+        wb.close()
         
     if not valid_films:
         raise ValueError("Databáze neobsahuje žádný platný film k zařazení.")

@@ -6,8 +6,6 @@ import shutil
 import subprocess
 import tempfile
 from urllib.parse import urlparse, unquote
-import requests
-from packaging import version
 from PySide6.QtCore import QThread, Signal
 from config import (
     GITHUB_OWNER,
@@ -173,6 +171,8 @@ class UpdateCheckerWorker(QThread):
 
     def run(self):
         try:
+            import requests
+            from packaging import version
             response = requests.get(self.api_url, timeout=5)
             if response.status_code != 200:
                 self.error_signal.emit("Nepodařilo se připojit k GitHubu.")
@@ -272,6 +272,7 @@ class UpdateDownloadWorker(QThread):
     def run(self):
         staging_dir: str | None = None
         try:
+            import requests
             filename = self._validate_target_filename()
             staging_dir = tempfile.mkdtemp(prefix="filmana_update_")
             part_path = os.path.join(staging_dir, f"{filename}.part")
