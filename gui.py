@@ -1,10 +1,13 @@
 from PySide6.QtWidgets import QMainWindow, QMessageBox, QFileDialog, QHeaderView, QApplication, QCheckBox, QDialog, QVBoxLayout, QFormLayout, QPushButton, QLineEdit, QProgressDialog, QLabel
 from PySide6.QtCore import Qt, QSize, QItemSelectionModel, QThread, QTimer, QEvent, QItemSelection
 from PySide6.QtGui import QShortcut, QKeySequence, QIcon
+import os
 import copy
 import json
 import unicodedata
 import subprocess
+from pathlib import Path
+from datetime import datetime
 from urllib.parse import urlparse
 import data_types as dt
 from ui_main import Ui_MainWindow
@@ -172,19 +175,22 @@ class MainWindow(QMainWindow):
         self._pending_install_path: str | None = None
         self._token_expired_pending = False
         self._expired_upload_context = None
+        self._active_upload_owner: dict | None = None
+        self._quarantined_recovery_info: tuple[Path, dict | None] | None = None
         self.recovery_file = APP_DIR / "recovery_state.json" 
         
         if self.recovery_file.exists():
+            parsed_recovery = None
             try:
                 from api_client import is_valid_recovery_data
                 with open(self.recovery_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if is_valid_recovery_data(data):
-                    self.recovery_state = data
+                    parsed_recovery = json.load(f)
+                if is_valid_recovery_data(parsed_recovery):
+                    self.recovery_state = parsed_recovery
                 else:
-                    self._clear_recovery_state()
+                    self._quarantine_invalid_recovery_file(parsed_recovery)
             except Exception:
-                self._clear_recovery_state()
+                self._quarantine_invalid_recovery_file(parsed_recovery)
         
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self) # načte design z ui_main.py
@@ -605,6 +611,12 @@ class MainWindow(QMainWindow):
         done_count = len(state.get("completed_sections", []))
         total_count = len(state.get("payload", {}))
 
+        if state.get("preserve_recovery") and state.get("post_uncertain"):
+            return (
+                "Stav: Výsledek se nepodařilo ověřit.\n"
+                "Předchozí vytváření draftu skončilo nejasným výsledkem. Původní záznam byl zachován a nový POST nebyl automaticky odeslán – zkontrolujte stav přímo v CMS.",
+                False,
+            )
         if state.get("preserve_recovery"):
             return (
                 "Stav: Neodesláno.\nObnova přenosu byla zastavena před zápisem na server. Původní rozpracovaný stav zůstal zachován.",
@@ -635,8 +647,8 @@ class MainWindow(QMainWindow):
         if state.get("post_in_flight"):
             return (
                 "Stav: Výsledek se nepodařilo ověřit.\n"
-                "Přenos byl přerušen během vytváření draftu a kvůli nedostupnosti serveru zatím nelze potvrdit, zda draft v CMS vznikl.\n"
-                "Záznam o záměru byl zachován – při dalším pokusu o dokončení aplikace nejprve provede kontrolní čtení.",
+                "Přenos byl přerušen během vytváření draftu a zatím nelze potvrdit, zda draft v CMS vznikl (server může požadavek dokončovat opožděně).\n"
+                "Záznam o neověřeném pokusu byl zachován – zkontrolujte stav přímo v CMS.",
                 True,
             )
         return ("", False)
@@ -667,18 +679,19 @@ class MainWindow(QMainWindow):
             if note:
                 error_msg += f"\n\n--- STAV PŘENOSU ---\n{note}"
                 if should_persist and not self._save_recovery_state(state):
-                    error_msg += "\n\nStav přenosu se nepodařilo uložit na disk. Chcete-li přenos zopakovat, nezavírejte aplikaci."
+                    error_msg += "\n\nStav přenosu se nepodařilo uložit na disk (nebo na disku již leží jiný rozpracovaný přenos). Chcete-li přenos zopakovat, nezavírejte aplikaci."
             else:
+                from api_client import is_same_recovery_owner
                 if (
                     self.recovery_state
-                    and self.recovery_state.get("api_url") == state.get("api_url")
-                    and self.recovery_state.get("homepage") == state.get("homepage")
-                    and self.recovery_state.get("payload") == state.get("payload")
+                    and is_same_recovery_owner(self.recovery_state, state)
                     and not state.get("persist_failed")
+                    and not state.get("preserve_recovery")
                 ):
-                    self._clear_recovery_state()
+                    self._clear_recovery_state(expected_owner=state)
                 error_msg += f"\n\n--- STAV PŘENOSU ---\n{self._format_terminal_state_note(state)}"
 
+        self._active_upload_owner = None
         QApplication.restoreOverrideCursor()
         self.set_ui_busy(False)
         QMessageBox.critical(self, "Chyba", error_msg)
@@ -768,7 +781,8 @@ class MainWindow(QMainWindow):
             
     def _on_api_success(self, message):
         self.statusBar().clearMessage()
-        self._clear_recovery_state()
+        self._clear_recovery_state(expected_owner=self._active_upload_owner)
+        self._active_upload_owner = None
         if self.current_api_url and self.current_token:
             if not save_credentials(self.current_api_url, self.current_token):
                 message += "\n\n(Poznámka: Přístupové údaje se nepodařilo uložit na disk.)"
@@ -969,33 +983,81 @@ class MainWindow(QMainWindow):
             self.progress_dialog.deleteLater()
             self.progress_dialog = None
             
-    def _clear_recovery_state(self):
-        self.recovery_state = None
+    def _quarantine_invalid_recovery_file(self, parsed_data: object = None) -> None:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_path = self.recovery_file.with_name(f"recovery_state.invalid_{ts}.json")
+        counter = 1
+        while backup_path.exists():
+            backup_path = self.recovery_file.with_name(f"recovery_state.invalid_{ts}_{counter}.json")
+            counter += 1
         try:
-            self.recovery_file.unlink(missing_ok=True) # odstraní soubor s uloženým nouzovým stavem
+            os.replace(str(self.recovery_file), str(backup_path))
+            self._quarantined_recovery_info = (backup_path, parsed_data if isinstance(parsed_data, dict) else None)
         except OSError:
-            pass
-        
+            self._quarantined_recovery_info = (self.recovery_file, parsed_data if isinstance(parsed_data, dict) else None)
+
+    def _clear_recovery_state(self, expected_owner: dict | None = None):
+        owner = expected_owner if isinstance(expected_owner, dict) else self.recovery_state
+        can_unlink = True
+        if self.recovery_file.exists():
+            if not isinstance(owner, dict):
+                can_unlink = False
+            else:
+                try:
+                    from api_client import is_same_recovery_owner, is_valid_recovery_data
+                    with open(self.recovery_file, "r", encoding="utf-8") as f:
+                        disk_data = json.load(f)
+                    if not is_same_recovery_owner(disk_data, owner):
+                        can_unlink = False
+                        if self.recovery_state is None and is_valid_recovery_data(disk_data):
+                            self.recovery_state = disk_data
+                except Exception:
+                    can_unlink = False
+
+        if can_unlink:
+            self.recovery_state = None
+            try:
+                self.recovery_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        elif isinstance(self.recovery_state, dict) and isinstance(owner, dict):
+            from api_client import is_same_recovery_owner
+            if is_same_recovery_owner(self.recovery_state, owner):
+                self.recovery_state = None
+
     def _has_active_recovery(self) -> bool:
         return isinstance(self.recovery_state, dict) and bool(
             self.recovery_state.get("draft_id") or self.recovery_state.get("post_in_flight")
         )
 
     def _on_worker_state_persisted(self, persisted_state: dict):
-        self.recovery_state = copy.deepcopy(persisted_state) if persisted_state else None
+        if persisted_state:
+            self.recovery_state = copy.deepcopy(persisted_state)
+            self._active_upload_owner = copy.deepcopy(persisted_state)
+        else:
+            self.recovery_state = None
 
     def _save_recovery_state(self, state):
         if not isinstance(state, dict):
             return False
-        from api_client import clean_persisted_state, save_recovery_file_atomic, is_valid_recovery_data
+        from api_client import clean_persisted_state, save_recovery_file_atomic, is_valid_recovery_data, is_same_recovery_owner
         clean_state = clean_persisted_state(state)
+        if not is_valid_recovery_data(clean_state):
+            return False
+        if self.recovery_file.exists():
+            try:
+                with open(self.recovery_file, "r", encoding="utf-8") as f:
+                    disk_data = json.load(f)
+                if not is_same_recovery_owner(disk_data, clean_state):
+                    return False
+            except Exception:
+                return False
         try:
             save_recovery_file_atomic(self.recovery_file, clean_state)
             self.recovery_state = copy.deepcopy(clean_state)
             return True
         except (OSError, TypeError, ValueError):
-            if is_valid_recovery_data(clean_state):
-                self.recovery_state = copy.deepcopy(clean_state)
+            self.recovery_state = copy.deepcopy(clean_state)
             return False
 
     def _cleanup_download_worker(self):
@@ -1020,7 +1082,7 @@ class MainWindow(QMainWindow):
         dialog = CMSDialog(self, clear_token=clear_token, region=region, payload=payload, recovery_state=active_recovery)
         if dialog.exec():
             if discard_previous_recovery and not resume:
-                self._clear_recovery_state()
+                self._clear_recovery_state(expected_owner=self.recovery_state)
             self.current_api_url, self.current_token = dialog.get_data()
 
             self.statusBar().showMessage(f"Připojuji se k API: {self.current_api_url} ({region.upper()}) a odesílám {len(payload)} sekcí...", 0)
@@ -1035,6 +1097,7 @@ class MainWindow(QMainWindow):
                 active_recovery,
                 recovery_file=self.recovery_file,
             )
+            self._active_upload_owner = copy.deepcopy(active_recovery) if active_recovery else copy.deepcopy(self.worker.state)
             self.worker.status_info.connect(self._on_worker_status)
             self.worker.state_persisted.connect(self._on_worker_state_persisted)
             self.worker.success.connect(self._on_api_success)
@@ -1045,6 +1108,24 @@ class MainWindow(QMainWindow):
             self.worker.start()
 
     def _check_startup_recovery(self):
+        if self._quarantined_recovery_info is not None:
+            q_path, q_data = self._quarantined_recovery_info
+            self._quarantined_recovery_info = None
+            details = ""
+            if isinstance(q_data, dict):
+                q_url = q_data.get("api_url") or "-"
+                q_reg = str(q_data.get("homepage") or "-").upper()
+                q_draft = q_data.get("draft_id") if q_data.get("draft_id") is not None else "neuvedeno"
+                details = f"\n\nNalezené údaje ze souboru:\nServer: {q_url}\nZemě: {q_reg}\nDraft ID: {q_draft}"
+            QMessageBox.warning(
+                self,
+                "Neplatný nebo starší soubor obnovy",
+                f"Byl nalezen starší nebo poškozený záznam o přerušeném přenosu, u kterého nelze bezpečně pokračovat automaticky.\n\n"
+                f"Soubor NEBYL smazán – byl přesunut do zálohy:\n{q_path}"
+                f"{details}\n\n"
+                f"Zkontrolujte prosím stav rozpracovaného draftu ručně přímo v CMS.",
+            )
+
         if self._has_active_recovery() and isinstance(self.recovery_state, dict):
             region = str(self.recovery_state.get("homepage", "")).upper()
             api_url = self.recovery_state.get("api_url", "")
@@ -1053,18 +1134,48 @@ class MainWindow(QMainWindow):
             draft_label = str(raw_draft) if raw_draft else "nepotvrzeno (přerušeno při vytváření)"
             rec_payload = self.recovery_state.get("payload", {})
             secs_label = ", ".join(rec_payload.keys()) if isinstance(rec_payload, dict) else "-"
-            recovery_dialog = QMessageBox.question(
-                self,
-                "Dokončení přenosu",
-                f"Chcete dokončit přerušený přenos?\n\nServer: {api_url}\nZemě: {region}\nSekce: {secs_label}\nZdrojová homepage ID: {source_id}\nDraft ID: {draft_label}",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+
+            msg_box = QMessageBox(self)
+            msg_box.setWindowTitle("Dokončení přenosu")
+            msg_box.setIcon(QMessageBox.Icon.Question)
+            msg_box.setText(
+                f"Byl nalezen přerušený přenos do CMS:\n\n"
+                f"Server: {api_url}\n"
+                f"Země: {region}\n"
+                f"Sekce: {secs_label}\n"
+                f"Zdrojová homepage ID: {source_id}\n"
+                f"Draft ID: {draft_label}\n\n"
+                f"Chcete přenos dokončit nyní, odložit jej na později, nebo záznam o obnově trvale zahodit?"
             )
-            if recovery_dialog == QMessageBox.StandardButton.Yes:
+            btn_resume = msg_box.addButton("Dokončit přenos", QMessageBox.ButtonRole.AcceptRole)
+            btn_later = msg_box.addButton("Odložit na později", QMessageBox.ButtonRole.RejectRole)
+            btn_discard = msg_box.addButton("Trvale zahodit", QMessageBox.ButtonRole.DestructiveRole)
+            msg_box.setDefaultButton(btn_resume)
+            msg_box.setEscapeButton(btn_later)
+            msg_box.exec()
+
+            clicked = msg_box.clickedButton()
+            if clicked == btn_resume:
                 self._start_cms_upload(self.recovery_state["homepage"], self.recovery_state["payload"], resume=True)
+            elif clicked == btn_discard:
+                confirm = QMessageBox.question(
+                    self,
+                    "Potvrdit zahození obnovy",
+                    f"Opravdu chcete trvale smazat lokální záznam o přerušeném přenosu?\n\n"
+                    f"V CMS ({api_url}) mohl zůstat rozpracovaný draft ({draft_label}).",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if confirm == QMessageBox.StandardButton.Yes:
+                    self._clear_recovery_state(expected_owner=self.recovery_state)
+                    self.set_ui_busy(False)
+                else:
+                    self.statusBar().showMessage("Záznam o rozpracovaném přenosu byl ponechán na později.", 5000)
             else:
-                self._clear_recovery_state()
-                self.set_ui_busy(False)
-                QMessageBox.information(self, "Upozornění", f"V CMS ({api_url}) mohl zůstat rozpracovaný draft ({draft_label}).")
+                self.statusBar().showMessage(
+                    "Dokončení přenosu bylo odloženo. Pokračovat můžete tlačítkem 'Odeslat do CMS'.",
+                    6000,
+                )
                 
     def _start_update_check(self):
         if not self.isVisible(): return # kdyby uživatel okno zavřel v prvních milisekundách, kontrola se ani nespustí

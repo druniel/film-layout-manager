@@ -1,6 +1,8 @@
 import sys
-from PySide6.QtWidgets import QApplication, QSplashScreen, QProgressBar
+from PySide6.QtWidgets import QApplication, QSplashScreen, QProgressBar, QMessageBox
+from PySide6.QtCore import QLockFile
 from PySide6.QtGui import QIcon, QPixmap
+from security import APP_DIR
 from utils import get_resource_path
 
 class CustomSplashScreen(QSplashScreen):
@@ -21,19 +23,30 @@ class CustomSplashScreen(QSplashScreen):
 def main():
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(get_resource_path("img/filmana-layout-dark-tile.ico")))
-    splash = CustomSplashScreen(get_resource_path("img/splash_400.png"))
-    splash.show()
-    splash.update_progress(15)
-    import qdarktheme
-    app.setStyleSheet(qdarktheme.load_stylesheet("dark"))
-    splash.update_progress(40)
-    from gui import MainWindow
-    splash.update_progress(75)
-    window = MainWindow()
-    splash.update_progress(100)
-    window.showMaximized()
-    splash.finish(window)
-    sys.exit(app.exec())
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    instance_lock = QLockFile(str(APP_DIR / "filmana.lock"))
+    instance_lock.setStaleLockTime(0)
+    if not instance_lock.tryLock(100):
+        QMessageBox.warning(None, "Aplikace již běží", "Filmana GRF je již spuštěn v jiném okně.\n" "Pro bezpečnost přenosů do CMS lze mít současně otevřenou jen jednu instanci aplikace.")
+        sys.exit(0)
+    try:
+        splash = CustomSplashScreen(get_resource_path("img/splash_400.png"))
+        splash.show()
+        splash.update_progress(15)
+        import qdarktheme
+        app.setStyleSheet(qdarktheme.load_stylesheet("dark"))
+        splash.update_progress(40)
+        from gui import MainWindow
+        splash.update_progress(75)
+        window = MainWindow()
+        splash.update_progress(100)
+        window.showMaximized()
+        splash.finish(window)
+        exit_code = app.exec()
+    finally:
+        instance_lock.unlock()
+        
+    sys.exit(exit_code)
 
 if __name__ == "__main__":
     main()

@@ -1,6 +1,7 @@
 import openpyxl
 import random
 import math
+from decimal import Decimal, InvalidOperation
 import data_types as dt
 
 def _is_empty_cell(val) -> bool: # náhrada za pd.isna()
@@ -27,13 +28,16 @@ def _parse_exact_int(val) -> int | None: # náhrada za pd.to_numeric, převádí
         try:
             return int(text)
         except ValueError:
+            if len(text) > 100: return None
             try:
-                num = float(text)
-            except ValueError:
+                dec = Decimal(text)
+            except InvalidOperation:
                 return None
-            if math.isnan(num) or math.isinf(num) or not num.is_integer():
+            _, digits, exp = dec.as_tuple()
+            if not dec.is_finite() or not isinstance(exp, int) or len(digits) + exp > 50:
                 return None
-            return int(num)
+            if dec != int(dec): return None
+            return int(dec)
     else:
         return None
 

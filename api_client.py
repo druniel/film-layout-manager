@@ -2,6 +2,7 @@ import os
 import json
 import time
 import copy
+import uuid
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from PySide6.QtCore import QThread, Signal
 import security
 
 SECTION_META_KEYS = ("type", "section_type", "kind", "genre", "genres", "genre_id", "category", "categories", "filter", "landing_page")
+AUTOMATIC_SECTION_TYPES = frozenset({"POPULAR", "WATCHING", "NEWEST", "ORIGINALS", "WATCHLIST"})
 TRANSIENT_STATE_KEYS = ("preserve_recovery", "conflict_detected", "draft_invalidated", "post_uncertain", "uncertain_draft_id", "persist_failed")
 
 class TokenExpiredError(Exception):
@@ -35,14 +37,7 @@ def save_recovery_file_atomic(file_path: Path, state: dict[str, Any]) -> None:
     file_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(file_path.parent),
-            prefix=f"{file_path.stem}_",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=str(file_path.parent), prefix=f"{file_path.stem}_", suffix=".tmp", delete=False) as tmp_file:
             tmp_path = Path(tmp_file.name)
             tmp_file.write(payload_text)
             tmp_file.flush()
@@ -79,8 +74,20 @@ def _is_valid_map_and_snaps(data: dict[str, Any], rec_payload: dict[str, Any], r
                 return False
     return True
 
+def is_same_recovery_owner(state_a: Any, state_b: Any) -> bool:
+    if not isinstance(state_a, dict) or not isinstance(state_b, dict):
+        return False
+    op_a = state_a.get("operation_id")
+    op_b = state_b.get("operation_id")
+    if isinstance(op_a, str) and op_a.strip() and isinstance(op_b, str) and op_b.strip():
+        return op_a == op_b
+    return (str(state_a.get("api_url", "")).strip().rstrip("/") == str(state_b.get("api_url", "")).strip().rstrip("/") and state_a.get("homepage") == state_b.get("homepage") and state_a.get("source_id") == state_b.get("source_id") and state_a.get("draft_id") == state_b.get("draft_id") and state_a.get("payload") == state_b.get("payload"))
+
 def is_valid_recovery_data(data: Any) -> bool:
     if not isinstance(data, dict):
+        return False
+    op_id = data.get("operation_id")
+    if op_id is not None and (not isinstance(op_id, str) or not op_id.strip()):
         return False
     rec_url = data.get("api_url")
     rec_hp = data.get("homepage")
@@ -128,25 +135,30 @@ class ApiWorker(QThread):
         self.recovery_file = Path(recovery_file) if recovery_file is not None else (security.APP_DIR / "recovery_state.json")
         self._last_etag: str | None = None
         self._session: requests.Session | None = None
+        self._template_section_ids: set[int] = set()
+        self._template_sections_raw: list[dict[str, Any]] = []
+        self._operation_id: str = (recovery_state["operation_id"] if isinstance(recovery_state, dict) and isinstance(recovery_state.get("operation_id"), str) and recovery_state["operation_id"].strip()else uuid.uuid4().hex)
         self.state: dict[str, Any]
         if not self.is_recovery:
-            self.state = {
-                "source_id": None,
-                "draft_id": None,
-                "post_in_flight": False,
-                "in_flight_section": None,
-                "completed_sections": [],
-                "section_map": None,
-                "section_snapshots": {},
-                "completed_snapshots": {},
-                "api_url": self.api_url,
-                "homepage": self.homepage,
-                "payload": self.payload,
-            }
+            self.state = {"operation_id": self._operation_id, "source_id": None, "draft_id": None, "post_in_flight": False, "in_flight_section": None, "completed_sections": [], "section_map": None, "section_snapshots": {}, "completed_snapshots": {}, "api_url": self.api_url, "homepage": self.homepage, "payload": self.payload,}
         else:
             self.state = {"preserve_recovery": True}
 
+    def _check_recovery_file_ownership(self) -> bool:
+        if not self.recovery_file.exists():
+            return True
+        try:
+            existing = json.loads(self.recovery_file.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        compare_target = self.recovery_input if (self.is_recovery and isinstance(self.recovery_input, dict)) else self.state
+        return is_same_recovery_owner(existing, compare_target)
+
     def _persist_state(self) -> None:
+        if self.recovery_file.exists() and not self._check_recovery_file_ownership():
+            self.state["preserve_recovery"] = True
+            self.state["persist_failed"] = True
+            raise Exception("Na disku již existuje jiný uložený rozpracovaný přenos. " "Zápis byl zastaven, aby nedošlo k přepsání cizí obnovy.")
         clean_state = clean_persisted_state(self.state)
         try:
             save_recovery_file_atomic(self.recovery_file, clean_state)
@@ -156,6 +168,8 @@ class ApiWorker(QThread):
         self.state_persisted.emit(copy.deepcopy(clean_state))
 
     def _clear_persisted_state(self) -> None:
+        if self.recovery_file.exists() and not self._check_recovery_file_ownership():
+            return
         try:
             self.recovery_file.unlink(missing_ok=True)
         except OSError:
@@ -189,14 +203,18 @@ class ApiWorker(QThread):
                 return False
         return True
     
-    def _is_unpublished_draft(self, hp_obj: Any) -> bool:
-        if not isinstance(hp_obj, dict):
+    def _is_unpublished_draft(self, hp_obj: Any, require_explicit: bool = True) -> bool:
+        if not isinstance(hp_obj, dict) or hp_obj.get("date_published_to") is not None:
             return False
-        return hp_obj.get("date_published_from") is None and hp_obj.get("date_published_to") is None
+        if require_explicit:
+            return ("date_published_from" in hp_obj and hp_obj["date_published_from"] is None)
+        return ("date_published_from" not in hp_obj or hp_obj["date_published_from"] is None)
     
     def _describe_publication_state(self, hp_obj: Any) -> str:
         if not isinstance(hp_obj, dict):
             return "invalid"
+        if "date_published_from" not in hp_obj:
+            return "missing"
         pub_from = hp_obj.get("date_published_from")
         pub_to = hp_obj.get("date_published_to")
         if pub_from is None and pub_to is None:
@@ -215,6 +233,8 @@ class ApiWorker(QThread):
 
     def _raise_unexpected_draft_pub_state(self, hp_obj: Any, prefix: str, suffix: str = "") -> None:
         pub_state = self._describe_publication_state(hp_obj)
+        if pub_state == "missing":
+            raise Exception(f"{prefix} neobsahuje povinný průkaz stavu publikace ('date_published_from': null){suffix}.")
         if pub_state == "scheduled":
             raise Exception(f"{prefix} má naplánovanou publikaci na budoucí čas{suffix}.")
         if pub_state == "published":
@@ -228,6 +248,7 @@ class ApiWorker(QThread):
         raise Exception(f"Kritická chyba integrity: {label} není skutečně publikovaná.")
     
     def _invalidate_draft_state(self) -> None:
+        self._clear_persisted_state()
         self.state["draft_id"] = None
         self.state["source_id"] = None
         self.state["post_in_flight"] = False
@@ -238,7 +259,6 @@ class ApiWorker(QThread):
         self.state["completed_snapshots"] = {}
         self.state.pop("conflict_detected", None)
         self.state["draft_invalidated"] = True
-        self._clear_persisted_state()
 
     def _compare_section_metadata(
         self,
@@ -273,7 +293,9 @@ class ApiWorker(QThread):
             if not (type(sid) is int and sid > 0) or sid in seen_ids:
                 raise Exception("Kritická chyba integrity: Zdrojová homepage obsahuje neplatné nebo duplicitní ID sekce.")
             seen_ids.add(sid)
-
+            
+        self._template_section_ids = set(seen_ids)
+        self._template_sections_raw = copy.deepcopy(raw_sections)
         template_by_cat: dict[str, dict[str, Any]] = {}
         for cat_name in self.payload.keys():
             matches = [s for s in raw_sections if isinstance(s, dict) and s.get("name") == cat_name]
@@ -283,6 +305,65 @@ class ApiWorker(QThread):
                 raise Exception(f"Kategorie '{cat_name}' se na homepage vyskytuje vícekrát ({len(matches)}x). Mapování není jednoznačné.")
             template_by_cat[cat_name] = matches[0]
         return template_by_cat
+
+    def _verify_full_clone_structure(self, draft_detail: dict[str, Any]) -> None:
+        if not self._template_sections_raw:
+            return
+        draft_sections = draft_detail.get("sections")
+        if not isinstance(draft_sections, list):
+            raise Exception("Kritická chyba integrity: Cílový draft neobsahuje platný seznam sekcí.")
+        if len(draft_sections) != len(self._template_sections_raw):
+            self.state["conflict_detected"] = True
+            raise Exception(
+                f"Konflikt nebo neúplný klon v CMS: Počet sekcí v draftu ({len(draft_sections)}) "
+                f"neodpovídá zdrojové předloze ({len(self._template_sections_raw)})."
+            )
+
+        modified_ids = set(self.state.get("completed_sections", []))
+        if type(self.state.get("in_flight_section")) is int:
+            modified_ids.add(self.state["in_flight_section"])
+
+        for idx, (t_sec, d_sec) in enumerate(zip(self._template_sections_raw, draft_sections), start=1):
+            if not isinstance(t_sec, dict) or not isinstance(d_sec, dict):
+                raise Exception("Kritická chyba integrity: Neplatný záznam sekce při kontrole klonu.")
+            if d_sec.get("id") in self._template_section_ids:
+                self.state["conflict_detected"] = True
+                raise Exception(f"Kritická chyba integrity: Sekce v draftu (ID {d_sec.get('id')}) sdílí ID s publikovanou předlohou.")
+            if t_sec.get("name") != d_sec.get("name"):
+                self.state["conflict_detected"] = True
+                raise Exception(
+                    f"Konflikt nebo neúplný klon v CMS: Pořadí nebo název sekce na pozici {idx} "
+                    f"neodpovídá předloze ({t_sec.get('name')!r} vs. {d_sec.get('name')!r})."
+                )
+            if ("position" in t_sec or "position" in d_sec) and t_sec.get("position") != d_sec.get("position"):
+                self.state["conflict_detected"] = True
+                raise Exception(
+                    f"Konflikt nebo neúplný klon v CMS: Pozice sekce '{t_sec.get('name') or idx}' "
+                    f"neodpovídá předloze ({t_sec.get('position')!r} vs. {d_sec.get('position')!r})."
+                )
+            sec_label = str(t_sec.get("name") or f"#{idx}")
+            self._compare_section_metadata(sec_label, t_sec, d_sec, "kontrola klonu předlohy vs. draft", require_same_keys=True)
+
+            if t_sec.get("type") not in AUTOMATIC_SECTION_TYPES and d_sec.get("id") not in modified_ids:
+                if "items" in t_sec or "items" in d_sec:
+                    t_items = t_sec.get("items")
+                    d_items = d_sec.get("items")
+                    if not isinstance(t_items, list) or not isinstance(d_items, list):
+                        self.state["conflict_detected"] = True
+                        raise Exception(f"Kritická chyba integrity: Ruční sekce '{sec_label}' nemá platný seznam 'items'.")
+                    if not all(isinstance(i, dict) and type(i.get("play_id")) is int and i["play_id"] > 0 for i in t_items):
+                        raise Exception(f"Kritická chyba integrity: Neplatné položky v předloze sekce '{sec_label}'.")
+                    if not all(isinstance(i, dict) and type(i.get("play_id")) is int and i["play_id"] > 0 for i in d_items):
+                        self.state["conflict_detected"] = True
+                        raise Exception(f"Kritická chyba integrity: Neplatné položky v klonu sekce '{sec_label}'.")
+                    t_pairs = [(i["play_id"], i.get("custom_names")) for i in t_items]
+                    d_pairs = [(i["play_id"], i.get("custom_names")) for i in d_items]
+                    if t_pairs != d_pairs:
+                        self.state["conflict_detected"] = True
+                        raise Exception(
+                            f"Konflikt nebo poškozený klon v CMS: Obsah ruční sekce '{sec_label}' "
+                            f"v draftu neodpovídá zdrojové předloze."
+                        )
 
     def _verify_and_map_draft_sections(
         self,
@@ -301,6 +382,11 @@ class ApiWorker(QThread):
             if not (type(sid) is int and sid > 0) or sid in sections_by_id:
                 raise Exception("Kritická chyba integrity: Cílový draft obsahuje neplatné nebo duplicitní ID sekce.")
             sections_by_id[sid] = s
+
+        overlapping_ids = set(sections_by_id.keys()) & self._template_section_ids
+        if overlapping_ids:
+            self.state["conflict_detected"] = True
+            raise Exception(f"Kritická chyba integrity: Cílový draft sdílí ID sekcí ({sorted(overlapping_ids)}) s publikovanou předlohou. Zápis byl zablokován.")
 
         existing_map = self.state.get("section_map")
         has_pinned_map = isinstance(existing_map, dict)
@@ -357,27 +443,17 @@ class ApiWorker(QThread):
 
         return sections_by_id
     
-    def _is_valid_names_list(self, names_val: list[Any]) -> bool:
-        if not names_val:
+    def _is_valid_translation(self, obj: Any) -> bool:
+        if not isinstance(obj, dict) or set(obj.keys()) != {"language", "value"}:
             return False
-        has_text = False
-        for n_item in names_val:
-            if isinstance(n_item, dict):
-                if not n_item or any(v is None for v in n_item.values()):
-                    return False
-                if "name" in n_item:
-                    if not isinstance(n_item["name"], str):
-                        return False
-                    if n_item["name"].strip():
-                        has_text = True
-                elif any(isinstance(v, str) and bool(v.strip()) for v in n_item.values()):
-                    has_text = True
-            elif isinstance(n_item, str):
-                if n_item.strip():
-                    has_text = True
-            else:
-                return False
-        return has_text
+        return (isinstance(obj["language"], str) and bool(obj["language"].strip()) and isinstance(obj["value"], str) and len(obj["value"]) <= 5000)
+    
+    def _is_valid_names_list(self, names_val: Any) -> bool:
+        if not isinstance(names_val, list) or not names_val:
+            return False
+        if not all(self._is_valid_translation(n_item) for n_item in names_val):
+            return False
+        return any(bool(n_item["value"].strip()) for n_item in names_val)
     
     def _is_valid_section_items(self, items_val: Any) -> bool:
         if not isinstance(items_val, list):
@@ -387,10 +463,7 @@ class ApiWorker(QThread):
                 return False
             if "custom_names" not in item or not isinstance(item["custom_names"], list):
                 return False
-            if not all(
-              isinstance(cn, str) or (isinstance(cn, dict) and bool(cn) and all(v is not None for v in cn.values()))
-              for cn in item["custom_names"]
-          ):
+            if not all(self._is_valid_translation(cn) for cn in item["custom_names"]):
               return False
         return True
 
@@ -405,6 +478,9 @@ class ApiWorker(QThread):
     ) -> dict[str, Any]:
         if not isinstance(section_detail, dict):
             raise Exception(f"Kritická chyba integrity: Server vrátil neplatný detail sekce '{cat_name}' (ID {section_id}).")
+        if section_id in self._template_section_ids:
+            self.state["conflict_detected"] = True
+            raise Exception(f"Kritická chyba integrity: Sekce '{cat_name}' (ID {section_id}) koliduje s ID sekce na živé předloze.")
         if section_detail.get("homepage") != self.state["draft_id"]:
             raise Exception(f"Kritická chyba integrity: Sekce '{cat_name}' (ID {section_id}) nepatří k cílovému draftu (ID {self.state['draft_id']}).")
         if "id" in section_detail and section_detail.get("id") != section_id:
@@ -604,24 +680,29 @@ class ApiWorker(QThread):
 
         hp_list = self._make_request("GET", f"/admin/homepages?country={country_id}", retry=retry)
         if not (isinstance(hp_list, list) and len(hp_list) == 1 and isinstance(hp_list[0], dict)):
-            self._invalidate_draft_state()
             raise Exception(f"Chyba vazby: Nepodařilo se jednoznačně ověřit aktivní slot homepage{progress_note}.")
 
         hp_slot = hp_list[0]
-        cur_obj = hp_slot.get("current")
-        drf_obj = hp_slot.get("draft")
+        if "current" not in hp_slot or "draft" not in hp_slot:
+            raise Exception(f"Chyba vazby: Odpověď serveru neobsahuje úplnou informaci o slotech 'current' a 'draft'{progress_note}.")
 
-        if isinstance(cur_obj, dict) and cur_obj.get("id") == expected_draft_id:
+        cur_obj = hp_slot["current"]
+        drf_obj = hp_slot["draft"]
+
+        if not isinstance(cur_obj, dict) or not (type(cur_obj.get("id")) is int and cur_obj["id"] > 0):
+            raise Exception(f"Chyba vazby: Nepodařilo se jednoznačně ověřit aktivní produkční homepage{progress_note}.")
+
+        if cur_obj.get("id") == expected_draft_id:
             self._invalidate_draft_state()
             raise Exception(f"Kritická chyba: Cílový draft (ID {expected_draft_id}) byl během přenosu publikován do živého vysílání{progress_note}!")
 
-        if (
-            not isinstance(cur_obj, dict)
-            or cur_obj.get("id") != expected_source_id
-            or ("country" in cur_obj and cur_obj.get("country") != country_id)
-            or ("date_published_from" in cur_obj and not self._is_currently_published(cur_obj))
-        ):
+        if cur_obj.get("id") != expected_source_id:
             self._invalidate_draft_state()
+            raise Exception(f"Chyba vazby: Během přenosu se změnila aktuální produkční verze homepage{progress_note}.")
+
+        if ("country" in cur_obj and cur_obj.get("country") != country_id) or (
+            "date_published_from" in cur_obj and not self._is_currently_published(cur_obj)
+        ):
             raise Exception(f"Chyba vazby: Během přenosu se změnila nebo zneplatnila aktuální produkční verze homepage{progress_note}.")
 
         if "date_published_from" not in cur_obj or "country" not in cur_obj:
@@ -632,19 +713,25 @@ class ApiWorker(QThread):
                 or cur_detail.get("country") != country_id
                 or not self._is_currently_published(cur_detail)
             ):
-                self._invalidate_draft_state()
                 raise Exception(f"Chyba vazby: Detail produkční homepage již není platně publikován pro danou zemi{progress_note}.")
 
-        if not isinstance(drf_obj, dict) or drf_obj.get("id") != expected_draft_id or drf_obj.get("id") == expected_source_id:
+        if drf_obj is None:
+            self._invalidate_draft_state()
+            raise Exception(f"Chyba vazby: Cílový draft (ID {expected_draft_id}) již není aktivním draftem homepage{progress_note}.")
+
+        if not isinstance(drf_obj, dict) or not (type(drf_obj.get("id")) is int and drf_obj["id"] > 0):
+            raise Exception(f"Chyba vazby: Nepodařilo se jednoznačně ověřit aktivní draft homepage{progress_note}.")
+
+        if drf_obj.get("id") != expected_draft_id or drf_obj.get("id") == expected_source_id:
             self._invalidate_draft_state()
             raise Exception(f"Chyba vazby: Cílový draft (ID {expected_draft_id}) již není aktivním draftem homepage{progress_note}.")
 
         if ("country" in drf_obj and drf_obj.get("country") != country_id) or ("parent" in drf_obj and drf_obj.get("parent") != expected_source_id):
-            self._invalidate_draft_state()
             raise Exception(f"Kritická chyba integrity: Aktivní draft (ID {expected_draft_id}) neodpovídá zemi nebo zdrojové předloze{progress_note}.")
 
-        if not self._is_unpublished_draft(drf_obj):
-            self._invalidate_draft_state()
+        if not self._is_unpublished_draft(drf_obj, require_explicit=False):
+            if self._describe_publication_state(drf_obj) in ("scheduled", "published"):
+                self._invalidate_draft_state()
             self._raise_unexpected_draft_pub_state(drf_obj, f"Kritická chyba: Cílový draft (ID {expected_draft_id})", progress_note)
 
         draft_detail = self._make_request("GET", f"/admin/homepages/{expected_draft_id}", retry=retry)
@@ -655,12 +742,14 @@ class ApiWorker(QThread):
             or draft_detail.get("country") != country_id
             or draft_detail.get("parent") != expected_source_id
         ):
-            self._invalidate_draft_state()
             raise Exception(f"Kritická chyba integrity: Detail draftu (ID {expected_draft_id}) neodpovídá očekávané identitě, zemi nebo předloze{progress_note}.")
 
-        if not self._is_unpublished_draft(draft_detail):
-            self._invalidate_draft_state()
+        if not self._is_unpublished_draft(draft_detail, require_explicit=True):
+            if self._describe_publication_state(draft_detail) in ("scheduled", "published"):
+                self._invalidate_draft_state()
             self._raise_unexpected_draft_pub_state(draft_detail, f"Kritická chyba: Cílový draft (ID {expected_draft_id})", progress_note)
+
+        self._verify_full_clone_structure(draft_detail)
 
         if isinstance(self.state.get("section_map"), dict):
             self._verify_and_map_draft_sections(draft_detail)
@@ -699,11 +788,23 @@ class ApiWorker(QThread):
                 if e.response is None:
                     raise UncertainRequestError(f"Chyba komunikace (bez odpovědi serveru): {e}")
                 status = e.response.status_code
+                err_cause: str | None = None
+                try:
+                    err_body = e.response.json()
+                    if isinstance(err_body, dict) and isinstance(err_body.get("cause"), str):
+                        err_cause = err_body["cause"].strip()
+                except ValueError:
+                    pass
                 if status == 401:
                     raise TokenExpiredError()
                 elif status == 403:
+                    if err_cause == "SECTION_DOES_NOT_EXIST" and "/admin/sections/" in endpoint:
+                        self.state["conflict_detected"] = True
+                        raise DeterministicHttpError("Konflikt v CMS (SECTION_DOES_NOT_EXIST): Cílová sekce v draftu neexistuje nebo byla odstraněna.")
                     raise DeterministicHttpError("Chyba oprávnění: Nemáte přístup k této akci.")
                 elif status == 404 and "/admin/sections/" in endpoint:
+                    if err_cause == "SECTION_IMMUTABLE":
+                        raise DeterministicHttpError("Sekci nelze upravit (SECTION_IMMUTABLE): Obsah této sekce se v CMS generuje automaticky.")
                     self.state["conflict_detected"] = True
                     raise DeterministicHttpError("Konflikt v CMS (404): Cílová sekce byla v průběhu přenosu z draftu odstraněna.")
                 elif status in (409, 412):
@@ -746,6 +847,7 @@ class ApiWorker(QThread):
             raise Exception("Kritická chyba: Obnovená data mají jiný obsah než aktuální nastavení. Nelze pokračovat.")
 
         self.state = clean_persisted_state(data)
+        self.state["operation_id"] = self._operation_id
         self.state.setdefault("post_in_flight", False)
         self.state.setdefault("in_flight_section", None)
         if not isinstance(self.state.get("section_snapshots"), dict):
@@ -780,6 +882,7 @@ class ApiWorker(QThread):
             self._clear_persisted_state()
             raise
         except UncertainRequestError as e:
+            self.state["post_uncertain"] = True
             try:
                 check_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
             except TokenExpiredError:
@@ -814,9 +917,7 @@ class ApiWorker(QThread):
                 raise Exception(
                     "Při vytváření draftu došlo k chybě spojení a mezitím se v CMS změnila aktivní produkční homepage. Zkontrolujte stav v CMS."
                 )
-            self.state["post_in_flight"] = False
-            self._clear_persisted_state()
-            raise Exception(f"Nepodařilo se vytvořit draft. Detail: {str(e)}")
+            raise Exception(f"Při vytváření draftu došlo k výpadku nebo vypršení spojení. Kontrolní čtení zatím draft neukázalo, server však může požadavek ještě dokončovat – výsledek je neověřen. Zkontrolujte stav v CMS. Detail: {str(e)}")
 
     def _finalize_created_draft(
         self,
@@ -835,7 +936,7 @@ class ApiWorker(QThread):
         if post_draft_data.get("parent") != current_id:
             self._invalidate_draft_state()
             raise Exception("Chyba vazby: Nový draft nevychází z očekávané produkční homepage.")
-        if not self._is_unpublished_draft(post_draft_data):
+        if not self._is_unpublished_draft(post_draft_data, require_explicit=False):
             self._invalidate_draft_state()
             self._raise_unexpected_draft_pub_state(post_draft_data, "Chyba vazby: Nový draft")
 
@@ -846,6 +947,7 @@ class ApiWorker(QThread):
 
         post_sections_by_id: dict[int, dict[str, Any]] | None = None
         if "sections" in post_draft_data:
+            self._verify_full_clone_structure(post_draft_data)
             post_sections_by_id = self._verify_and_map_draft_sections(post_draft_data, template_by_cat)
 
         draft_data = self._verify_active_draft(country_id)
@@ -881,7 +983,9 @@ class ApiWorker(QThread):
         if len(homepages_data) > 1 or not isinstance(homepages_data[0], dict):
             raise Exception("Server vrátil více homepages nebo neplatný formát. Výběr není jednoznačný.")
         homepage_info = homepages_data[0]
-        if homepage_info.get("draft") is not None:
+        if "current" not in homepage_info or "draft" not in homepage_info:
+            raise Exception("Kritická chyba integrity: Odpověď serveru neobsahuje úplnou informaci o slotech 'current' a 'draft'.")
+        if homepage_info["draft"] is not None:
             raise Exception("V CMS je už aktivní draft.")
 
         current_obj = homepage_info.get("current")
@@ -928,6 +1032,9 @@ class ApiWorker(QThread):
         current_detail: dict[str, Any],
         template_by_cat: dict[str, dict[str, Any]],
     ) -> tuple[dict[str, dict[str, Any]], dict[int, dict[str, Any]]]:
+        if "draft" not in homepage_info:
+            self.state = {"preserve_recovery": True}
+            raise Exception("Kritická chyba integrity: Odpověď serveru neobsahuje informaci o slotu 'draft'.")
         drf_slot = homepage_info.get("draft")
         if drf_slot is not None:
             found_id = drf_slot.get("id") if isinstance(drf_slot, dict) else None
@@ -941,17 +1048,8 @@ class ApiWorker(QThread):
                 f"u kterého nelze ověřit autorství. Nebyl proveden žádný zápis – zkontrolujte stav v CMS."
             )
 
-        current_id = self.state["source_id"]
-        current_name = current_detail.get("name")
-        if not (isinstance(current_name, str) and bool(current_name.strip())):
-            self.state = {"preserve_recovery": True}
-            raise Exception("Kritická chyba integrity: Zdrojová homepage nemá platný název.")
-
-        draft_payload = {"country": country_id, "name": current_name, "template": current_id}
-        self.status_info.emit(f"Server: {self.api_url} | Země: {self.homepage.upper()} ({country_id}) | Zdrojová homepage ID: {current_id}")
-        post_draft_data = self._create_draft_post(country_id, draft_payload)
-        draft_sections_by_id = self._finalize_created_draft(country_id, current_id, post_draft_data, template_by_cat)
-        return template_by_cat, draft_sections_by_id
+        self.state = {"preserve_recovery": True, "post_uncertain": True}
+        raise Exception("Předchozí vytváření draftu skončilo s neověřeným výsledkem. Slot draftu se v CMS nyní jeví volný, ale aplikace z bezpečnostních důvodů neopakuje POST automaticky. Zkontrolujte stav v CMS a případně zvolte 'Nový přenos'.")
 
     def _verify_completed_recovery_sections(
         self,
@@ -1014,6 +1112,9 @@ class ApiWorker(QThread):
             raise Exception("Server vrátil více homepages nebo neplatný formát. Výběr není jednoznačný.")
 
         homepage_info = homepages_data[0]
+        if "current" not in homepage_info or "draft" not in homepage_info:
+            self.state = {"preserve_recovery": True}
+            raise Exception("Kritická chyba integrity: Odpověď serveru neobsahuje klíče 'current' a 'draft'.")
         current_obj = homepage_info.get("current")
         if not isinstance(current_obj, dict):
             self.state = {"preserve_recovery": True}
@@ -1052,6 +1153,13 @@ class ApiWorker(QThread):
             self.state = {"preserve_recovery": True}
             raise Exception("Na serveru byl mezitím vytvořen jiný draft. Nelze pokračovat.")
 
+        if not self._is_unpublished_draft(homepage_info["draft"], require_explicit=False):
+            if self._describe_publication_state(homepage_info["draft"]) in ("scheduled", "published"):
+                self._invalidate_draft_state()
+            else:
+                self.state = {"preserve_recovery": True}
+            self._raise_unexpected_draft_pub_state(homepage_info["draft"], "Přerušený draft", ". Nelze pokračovat")
+
         draft_data = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}")
         if not isinstance(draft_data, dict) or draft_data.get("id") != self.state["draft_id"] or draft_data.get("country") != country_id:
             self.state = {"preserve_recovery": True}
@@ -1059,13 +1167,14 @@ class ApiWorker(QThread):
         if draft_data.get("parent") != self.state["source_id"]:
             self.state = {"preserve_recovery": True}
             raise Exception("Kritická chyba integrity: Přerušený draft nepatří k původní živé homepage. Nelze pokračovat.")
-        if not self._is_unpublished_draft(homepage_info["draft"]):
-            self._invalidate_draft_state()
-            self._raise_unexpected_draft_pub_state(homepage_info["draft"], "Přerušený draft", ". Nelze pokračovat")
-        if not self._is_unpublished_draft(draft_data):
-            self._invalidate_draft_state()
+        if not self._is_unpublished_draft(draft_data, require_explicit=True):
+            if self._describe_publication_state(draft_data) in ("scheduled", "published"):
+                self._invalidate_draft_state()
+            else:
+                self.state = {"preserve_recovery": True}
             self._raise_unexpected_draft_pub_state(draft_data, "Přerušený draft", ". Nelze pokračovat")
 
+        self._verify_full_clone_structure(draft_data)
         was_unmapped = self.state.get("section_map") is None
         draft_sections_by_id = self._verify_and_map_draft_sections(draft_data, template_by_cat)
         if was_unmapped:
@@ -1077,16 +1186,24 @@ class ApiWorker(QThread):
         valid_ids: set[int] = set()
         limit = 100
         offset = 0
+        pages_fetched = 0
+        max_pages = 500
         while True:
+            pages_fetched += 1
+            if pages_fetched > max_pages:
+                raise Exception(f"Kritická chyba stránkování u sekce '{cat_name}': Překročen maximální počet stránek povolených filmů (hints).")
             hints_data = self._make_request("GET", f"/admin/sections/{section_id}/hints?limit={limit}&offset={offset}")
             if not isinstance(hints_data, list):
                 raise Exception(f"Kritická chyba integrity: Server vrátil neplatný formát povolených filmů (hints) pro sekci '{cat_name}'.")
             if not hints_data:
                 break
+            before_count = len(valid_ids)
             for h_item in hints_data:
                 if not (isinstance(h_item, dict) and type(h_item.get("id")) is int and h_item["id"] > 0):
                     raise Exception(f"Kritická chyba integrity: Záznam v hints sekce '{cat_name}' nemá platné ID filmu.")
                 valid_ids.add(h_item["id"])
+            if len(valid_ids) == before_count:
+                raise Exception(f"Kritická chyba stránkování u sekce '{cat_name}': Server vrátil opakovanou stránku povolených filmů (hints) bez nových ID.")
             if len(hints_data) < limit:
                 break
             offset += limit
@@ -1171,9 +1288,7 @@ class ApiWorker(QThread):
         if not isinstance(section_map, dict):
             raise Exception("Kritická chyba integrity: Mapa cílových sekcí není k dispozici.")
 
-        self.status_info.emit(
-            f"Server: {self.api_url} | Země: {self.homepage.upper()} ({country_id}) | Zdroj ID: {self.state['source_id']} | Draft ID: {self.state['draft_id']} | Nepublikujte draft během přenosu!"
-        )
+        self.status_info.emit(f"Server: {self.api_url} | Země: {self.homepage.upper()} ({country_id}) | Zdroj ID: {self.state['source_id']} | Draft ID: {self.state['draft_id']} | Nepublikujte draft během přenosu!")
 
         for cat_name, section_id, update_payload in prepared_updates:
             cur_draft = self._verify_active_draft(country_id, expected_section_id=section_id)
@@ -1262,6 +1377,39 @@ class ApiWorker(QThread):
             if uploaded_plays != expected_plays:
                 self.state["conflict_detected"] = True
                 raise Exception(f"Ověření selhalo! Sekce '{cat_name}' (ID {mapped_id}) na serveru se neshoduje s odeslanými daty.")
+
+            final_detail = self._make_request("GET", f"/admin/sections/{mapped_id}")
+            final_snap = self._validate_and_snapshot_section(
+                cat_name, mapped_id, actual_section, final_detail, template_by_cat.get(cat_name), etag=self._last_etag
+            )
+            comp_snap = self.state["completed_snapshots"].get(str(mapped_id))
+            if not isinstance(comp_snap, dict):
+                raise Exception(f"Kritická chyba integrity: Chybí kontrolní snímek dokončené sekce '{cat_name}' (ID {mapped_id}).")
+
+            if actual_section.get("landing_page") is not comp_snap.get("landing_page") or final_snap["landing_page"] is not comp_snap.get("landing_page"):
+                self.state["conflict_detected"] = True
+                raise Exception(f"Ověření selhalo! U sekce '{cat_name}' (ID {mapped_id}) se po zápisu změnil parametr 'landing_page'.")
+
+            if final_snap["names"] != comp_snap.get("names"):
+                self.state["conflict_detected"] = True
+                raise Exception(f"Ověření selhalo! U sekce '{cat_name}' (ID {mapped_id}) neodpovídají uložené jazykové překlady ('names').")
+
+            expected_cnames_map = comp_snap.get("custom_names_map", {})
+            detail_cnames_map = {str(i["play_id"]): (i.get("custom_names") or []) for i in final_snap["items"]}
+            if detail_cnames_map != expected_cnames_map:
+                self.state["conflict_detected"] = True
+                raise Exception(f"Ověření selhalo! U sekce '{cat_name}' (ID {mapped_id}) neodpovídají vlastní popisky zachovaných filmů ('custom_names').")
+            if any("custom_names" in i for i in actual_items):
+                if not all(
+                    isinstance(i.get("custom_names"), list) and all(self._is_valid_translation(cn) for cn in i["custom_names"])
+                    for i in actual_items
+                ):
+                    self.state["conflict_detected"] = True
+                    raise Exception(f"Ověření selhalo! Přehled draftu vrátil neplatné 'custom_names' u sekce '{cat_name}' (ID {mapped_id}).")
+                draft_cnames_map = {str(i["play_id"]): i["custom_names"] for i in actual_items}
+                if draft_cnames_map != expected_cnames_map:
+                    self.state["conflict_detected"] = True
+                    raise Exception(f"Ověření selhalo! Přehled draftu u sekce '{cat_name}' (ID {mapped_id}) neodpovídá odeslaným vlastním popiskům.")
 
     def run(self):
         try:
