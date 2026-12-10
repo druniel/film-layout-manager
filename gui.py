@@ -1,5 +1,5 @@
 from PySide6.QtWidgets import QMainWindow, QMessageBox, QFileDialog, QHeaderView, QApplication, QCheckBox, QDialog, QVBoxLayout, QFormLayout, QPushButton, QLineEdit, QProgressDialog, QLabel
-from PySide6.QtCore import Qt, QSize, QItemSelectionModel, QThread, QTimer, QEvent
+from PySide6.QtCore import Qt, QSize, QItemSelectionModel, QThread, QTimer, QEvent, QItemSelection
 from PySide6.QtGui import QShortcut, QKeySequence, QIcon
 import copy
 import json
@@ -19,6 +19,9 @@ def _load_icon(name: str) -> QIcon:
     icon = QIcon(get_resource_path(f"img/icons/{name}.svg"))
     icon.addFile(get_resource_path(f"img/icons/{name}_disabled.svg"), QSize(), QIcon.Mode.Disabled)
     return icon
+
+def _strip_accents(s: str) -> str: # Pomocná funkce pro odstranění diakritiky
+    return "".join(c for c in unicodedata.normalize("NFD", str(s)) if unicodedata.category(c) != "Mn")
         
 class CMSDialog(QDialog):
     def __init__(self, parent = None, clear_token: bool = False, region: str = "cz", payload: dict | None = None, recovery_state: dict | None = None):
@@ -238,20 +241,23 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Přepnuto na homepage: {new_region.upper()}", 5000)
         
         if self.current_layout: # Uloží současnou tabulku do paměti pod starým regionem
-            self.region_layouts[old_region] = copy.deepcopy(self.current_layout)
+            self.region_layouts[old_region] = self.current_layout.clone()
+        
+        saved_new = self.region_layouts.get(new_region)
+        saved_old = self.region_layouts.get(old_region)
             
-        if self.region_layouts.get(new_region): # pokud už existuje tabulka regionu kam se přepíná, tak si jen natáhne to už vygenerovaný rozvržení
-            self.current_layout = copy.deepcopy(self.region_layouts[new_region])
+        if saved_new is not None: # pokud už existuje tabulka regionu kam se přepíná, tak si jen natáhne to už vygenerovaný rozvržení
+            self.current_layout = saved_new.clone()
             status_msg = f"Obnoveno předchozí rozvržení pro {new_region.upper()}."
-        elif self.films and self.category_rules and self.region_layouts.get(old_region): # pokud tabulka neexistuje, tak se snaží najít ty samé filmy v tom druhém jazyku, což je potřeba, pokud ten samý film musí být z nějakého důvodu zveřejněný zvlášť pro cz a sk
+        elif self.films and self.category_rules and saved_old is not None: # pokud tabulka neexistuje, tak se snaží najít ty samé filmy v tom druhém jazyku, což je potřeba, pokud ten samý film musí být z nějakého důvodu zveřejněný zvlášť pro cz a sk
             valid_films = [f for f in self.films if new_region in f.region]
-            self.current_layout = self._smart_swap_layout(self.region_layouts[old_region], valid_films, new_region)
-            self.region_layouts[new_region] = copy.deepcopy(self.current_layout)
+            self.current_layout = self._smart_swap_layout(saved_old, valid_films, new_region)
+            self.region_layouts[new_region] = self.current_layout.clone()
             status_msg = f"Tabulka byla úspěšně upravena pro {new_region.upper()}."
         else: # není co zobrazit
             return  
           
-        self.phase1_layout = copy.deepcopy(self.current_layout)
+        self.phase1_layout = self.current_layout.clone() if self.current_layout else None
                
         if self.table_model and self.current_layout:
             self.table_model.update_data(self.current_layout.result_table)
@@ -307,7 +313,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Doplňuji prázdná místa z rebufferu...")
         self.set_ui_busy(True)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        safe_backup = copy.deepcopy(backup_to_use)
+        safe_backup = backup_to_use.clone()
         self.worker = BuilderWorker(phase = 2, films = valid_films, category_rules = self.category_rules, layout_backup = safe_backup)
         self.worker.finished_signal.connect(self._on_phase2_finished)
         self.worker.error_signal.connect(self._on_worker_error)
@@ -434,28 +440,25 @@ class MainWindow(QMainWindow):
             self.statusBar().clearMessage()
             return
         
-        def strip_accents(s): # Pomocná funkce pro odstranění diakritiky (háčků a čárek)
-            return "".join(c for c in unicodedata.normalize("NFD", str(s)) if unicodedata.category(c) != "Mn")
+        if not self.current_layout: return    
+        sel_model = self.ui.tableView.selectionModel()
+        if not sel_model: return
+        search_query = _strip_accents(text.lower())
+        selection = QItemSelection()
+        first_match = None
             
-        search_query = strip_accents(text.lower())
-        found = False
-        self.ui.tableView.clearSelection()
+        for r, row in enumerate(self.current_layout.result_table): # hledá shodu buňku po buňce
+            for c, cell_text in enumerate(row):
+                if cell_text and search_query in _strip_accents(cell_text.lower()):
+                    index = self.table_model.index(r, c)
+                    selection.select(index, index)
+                    if first_match is None:
+                        first_match = index
+
+        sel_model.select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect)
             
-        for r in range(self.table_model.rowCount()): # hledá shodu buňku po buňce
-            for c in range(self.table_model.columnCount()):
-                index = self.table_model.index(r, c)
-                cell_data = self.table_model.data(index)
-                    
-                if cell_data:
-                    clean_cell = strip_accents(str(cell_data).lower())
-                    if search_query in clean_cell:
-                        self.ui.tableView.selectionModel().select(index, QItemSelectionModel.SelectionFlag.Select)
-                        
-                        if not found:
-                            self.ui.tableView.scrollTo(index)
-                            found = True
-            
-        if found:
+        if first_match is not None:
+            self.ui.tableView.scrollTo(first_match)
             self.statusBar().showMessage(f"Hledání pro '{text}' dokončeno.", 5000)
         else:
             self.statusBar().showMessage(f"Film '{text}' nebyl nalezen.", 5000)
@@ -592,7 +595,7 @@ class MainWindow(QMainWindow):
         self.ui.search_field.clear()
         self.current_layout = layout_result
         if self.current_layout is None: return
-        self.region_layouts[self.current_region] = copy.deepcopy(self.current_layout)
+        self.region_layouts[self.current_region] = self.current_layout.clone()
         if self.table_model:
             self.table_model.update_data(self.current_layout.result_table)
         self.statusBar().showMessage(self.current_layout.message, 5000)
@@ -685,11 +688,12 @@ class MainWindow(QMainWindow):
         self.statusBar().clearMessage()
         self.ui.search_field.clear()
         self.current_layout = layout_result
-        self.phase1_layout = copy.deepcopy(self.current_layout)
-        self.region_layouts[self.current_region] = copy.deepcopy(self.current_layout)
+        if self.current_layout is None: return
+        self.phase1_layout = self.current_layout.clone()
+        self.region_layouts[self.current_region] = self.current_layout.clone()
         other_region = "sk" if self.current_region == "cz" else "cz"
         self.region_layouts[other_region] = None # zneplatní tabulku pro druhý region, aby se při přepnutí musela vyrobit znovu a odpovídala novým datům
-        if self.current_layout is None: return
+        
         if self.table_model:
             self.table_model.update_data(self.current_layout.result_table)
         final_message = self.current_layout.message
@@ -841,9 +845,13 @@ class MainWindow(QMainWindow):
             self.ui.btn_cz.setStyleSheet(self.STYLE_LANG_BTN_INACTIVE)
             self.ui.btn_sk.setStyleSheet(self.STYLE_LANG_BTN_ACTIVE)
     
-    def _smart_swap_layout(self, layout, valid_films, new_region): # KDYŽ UŽIVATEL ROZMÍSTÍ FILMY NAPŘ. PRO CZ, APLIKACE SE POKUSÍ NAJÍT TY SAMÉ PRO SK, ABY MU UŠETŘILA PRÁCI
-        new_layout = copy.deepcopy(layout)
+    def _smart_swap_layout(self, layout: dt.LayoutResult, valid_films: list[dt.Film], new_region: str) -> dt.LayoutResult: # KDYŽ UŽIVATEL ROZMÍSTÍ FILMY NAPŘ. PRO CZ, APLIKACE SE POKUSÍ NAJÍT TY SAMÉ PRO SK, ABY MU UŠETŘILA PRÁCI
+        new_layout = layout.clone()
         valid_ids = {f.id for f in valid_films} # Seznam všech ID filmů povolených v daném regionu
+        films_by_title: dict[str, dt.Film] = {}
+        
+        for f in valid_films:
+            films_by_title.setdefault(" ".join(f.title.lower().split()), f)
         
         for r_idx in range(len(new_layout.id_table)):
             for c_idx in range(len(new_layout.id_table[r_idx])):
@@ -868,10 +876,9 @@ class MainWindow(QMainWindow):
                     target_4 = f"{base_title} - {new_region}"
                     # Prohledá slovenské filmy a najde ten, co odpovídá vygenerovanému názvu
                     replacement = None
-                    for f in valid_films:
-                        f_title_lower = " ".join(f.title.lower().split())
-                        if f_title_lower in [base_title, target_1, target_2, target_3, target_4]:
-                            replacement = f
+                    for candidate in (target_1, target_2, target_3, target_4, base_title):
+                        if candidate in films_by_title:
+                            replacement = films_by_title[candidate]
                             break
                         
                     success = False

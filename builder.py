@@ -19,6 +19,8 @@ def _build_flow_graph(films: list[dt.Film], category_rules: list[dt.CategoryRule
         G.add_node(cat_node)
         G.add_edge(cat_node, "T", capacity=capacities.get(rule.name, 0), weight=0) #propojení uzlu dané kategorie > s uzlem spotřebitele; kapacita = kolik max filmů může z kategorie ke spotřebiteli odtéct - kapacita je max 10 popř míň; váha znamená, kolik stojí poslat jednu jednotku, 0 = neutrální
         
+    cat_to_col = {rule.name: idx for idx, rule in enumerate(category_rules)}
+    
     for film in films: #smyčka stavící graf
         if not film.categories:
             continue
@@ -41,10 +43,8 @@ def _build_flow_graph(films: list[dt.Film], category_rules: list[dt.CategoryRule
         G.add_edge("S", movie_node, capacity=1, weight=weight) #propojení uzlu zdroje > s uzlem filmu; kapacita = ze zdroje do uzlu film může jít logicky jen 1 film
         
         for cat_name in film.categories: #prochází všechny kategorie do kterých film patří
-            try:
-                col_idx = next(i for i, r in enumerate(category_rules) if r.name == cat_name) # číslo sloupce dané kategorie, generátor proto, že najde první výskyt a tím končí
-            except StopIteration:
-                continue # pokud kategorie není v pravidlech, přeskočí se
+            col_idx = cat_to_col.get(cat_name)
+            if col_idx is None: continue
                 
             if any(abs(col_idx - c) < spacing for c in original_columns):
                 continue # pokud už film je v tabulce a nový sloupec je blízko, tak se tohle spojení vůbec nevytvoří

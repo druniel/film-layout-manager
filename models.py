@@ -4,7 +4,7 @@ class FilmTableModel(QAbstractTableModel): # PŘEKLADATEL propojující surová 
     def __init__(self, data, headers):
         super().__init__()
         self._data = data
-        self._headers = headers
+        self._headers = [str(h).replace(" ", "\n") for h in headers] # zalomení názvů katergorií na nové řádky jen jednou při vytvoření tabulky
         
     def rowCount(self, parent = None):
         if parent and parent.isValid():
@@ -27,8 +27,7 @@ class FilmTableModel(QAbstractTableModel): # PŘEKLADATEL propojující surová 
     
     def headerData(self, section, orientation, role: int = Qt.ItemDataRole.DisplayRole): # section je číslo/index sloupce, orientation je osa a role opět dotaz/vlastnost vyjádřená číslem
         if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
-            cat_name = str(self._headers[section])
-            return cat_name.replace(" ", "\n")
+            return self._headers[section]
         if role == Qt.ItemDataRole.TextAlignmentRole:
             return Qt.AlignmentFlag.AlignCenter
         return None
