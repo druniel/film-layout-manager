@@ -4,8 +4,8 @@ from PySide6.QtGui import QShortcut, QKeySequence, QIcon
 import os
 import copy
 import json
-import unicodedata
 import subprocess
+from typing import TypedDict
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse
@@ -14,18 +14,37 @@ from ui_main import Ui_MainWindow
 from utils import get_resource_path
 from security import save_credentials, load_credentials, APP_DIR
 from workers import LoaderWorker, BuilderWorker
-from models import FilmTableModel
+from models import FilmTableModel, strip_accents
 from config import CURRENT_APP_VERSION, GITHUB_OWNER, GITHUB_REPO
 from updater import UpdateCheckerWorker, UpdateDownloadWorker, verify_installer_signature
+from recovery_store import clean_persisted_state, save_recovery_file_atomic, is_valid_recovery_data, is_same_recovery_owner
+
+class _RecoverySummary(TypedDict):
+    region_upper: str
+    country_id: int
+    api_url: str
+    locked_url: str
+    source_id: str
+    draft_label: str
+    sec_names: list[str]
+    secs_str: str
+    total_cnt: int
+    done_cnt: int
 
 def _load_icon(name: str) -> QIcon:
     icon = QIcon(get_resource_path(f"img/icons/{name}.svg"))
     icon.addFile(get_resource_path(f"img/icons/{name}_disabled.svg"), QSize(), QIcon.Mode.Disabled)
     return icon
 
-def _strip_accents(s: str) -> str: # Pomocná funkce pro odstranění diakritiky
-    return "".join(c for c in unicodedata.normalize("NFD", str(s)) if unicodedata.category(c) != "Mn")
-        
+def _extract_recovery_summary(state: dict, fallback_region: str = "") -> _RecoverySummary:
+    region_code = str(state.get("homepage", fallback_region))
+    rec_payload = state.get("payload")
+    sec_names = [str(k) for k in rec_payload.keys()] if isinstance(rec_payload, dict) else []
+    done_list = state.get("completed_sections")
+    raw_draft = state.get("draft_id")
+    api_url = str(state.get("api_url", ""))
+    return {"region_upper": region_code.upper(), "country_id": 60 if region_code == "cz" else 202, "api_url": api_url, "locked_url": api_url.strip().rstrip("/"), "source_id": str(state.get("source_id", "-")), "draft_label": str(raw_draft) if raw_draft else "nepotvrzeno (přerušeno při vytváření)", "sec_names": sec_names, "secs_str": ", ".join(sec_names) if sec_names else "-", "total_cnt": len(sec_names), "done_cnt": len(done_list) if isinstance(done_list, list) else 0}
+
 class CMSDialog(QDialog):
     def __init__(self, parent = None, clear_token: bool = False, region: str = "cz", payload: dict | None = None, recovery_state: dict | None = None):
         super().__init__(parent)
@@ -39,26 +58,33 @@ class CMSDialog(QDialog):
         self.input_token.setPlaceholderText("Vložte Access token...")
         self.input_token.setEchoMode(QLineEdit.EchoMode.Password)
         self.saved_credentials = load_credentials()
+        is_resume = isinstance(recovery_state, dict) and bool(recovery_state.get("draft_id") or recovery_state.get("post_in_flight"))
         
-        if isinstance(recovery_state, dict) and (recovery_state.get("draft_id") or recovery_state.get("post_in_flight")):
-            effective_region = str(recovery_state.get("homepage", region))
-            country_id = 60 if effective_region == "cz" else 202
-            raw_draft = recovery_state.get("draft_id")
-            draft_text = str(raw_draft) if raw_draft else "nepotvrzeno (přerušeno při vytváření)"
-            rec_payload = recovery_state.get("payload")
-            sec_names = list(rec_payload.keys()) if isinstance(rec_payload, dict) else []
-            self.setWindowTitle("Dokončit přenos do CMS")
-            self.btn_submit = QPushButton("Dokončit přenos")
-            self.lbl_country = QLabel(f"{effective_region.upper()} (ID země: {country_id})")
-            self.lbl_sections = QLabel(f"{len(sec_names)} ({', '.join(sec_names)})" if sec_names else "-")
-            self.lbl_sections.setWordWrap(True)
-            self.lbl_source_id = QLabel(str(recovery_state.get("source_id", "-")))
-            self.lbl_draft_id = QLabel(draft_text)
-            form_layout.addRow("Země:", self.lbl_country)
-            form_layout.addRow("Sekce:", self.lbl_sections)
+        if is_resume and isinstance(recovery_state, dict):
+            info = _extract_recovery_summary(recovery_state, fallback_region=region)
+            sec_names = info["sec_names"]
+            title, btn_label = "Dokončit přenos do CMS", "Dokončit přenos"
+            country_text = f"{info['region_upper']} (ID země: {info['country_id']})"
+        else:
+            info = None
+            sec_names = list(payload.keys()) if isinstance(payload, dict) else []
+            title, btn_label = "Odeslat do CMS", "Odeslat"
+            country_text = f"{region.upper()} (ID země: {60 if region == 'cz' else 202})"
+        
+        self.setWindowTitle(title)
+        self.btn_submit = QPushButton(btn_label)
+        self.lbl_country = QLabel(country_text)
+        self.lbl_sections = QLabel(f"{len(sec_names)} ({', '.join(sec_names)})" if sec_names else "-")
+        self.lbl_sections.setWordWrap(True)
+        form_layout.addRow("Země:", self.lbl_country)
+        form_layout.addRow("Sekce:", self.lbl_sections)
+        
+        if info is not None:
+            self.lbl_source_id = QLabel(info["source_id"])
+            self.lbl_draft_id = QLabel(info["draft_label"])
             form_layout.addRow("Zdrojová homepage ID:", self.lbl_source_id)
             form_layout.addRow("Rozpracovaný draft ID:", self.lbl_draft_id)
-            locked_url = str(recovery_state.get("api_url", "")).strip().rstrip("/")
+            locked_url = info["locked_url"]
             self._locked_url = locked_url
             self.api_url.setText(locked_url)
             self.api_url.setReadOnly(True)
@@ -67,23 +93,13 @@ class CMSDialog(QDialog):
                 self.input_token.setText(self.saved_credentials.get("token", ""))
             else:
                 self.input_token.setFocus()
-        else:
-            country_id = 60 if region == "cz" else 202
-            sec_names = list(payload.keys()) if isinstance(payload, dict) else []
-            self.setWindowTitle("Odeslat do CMS")
-            self.btn_submit = QPushButton("Odeslat")
-            self.lbl_country = QLabel(f"{region.upper()} (ID země: {country_id})")
-            self.lbl_sections = QLabel(f"{len(sec_names)} ({', '.join(sec_names)})" if sec_names else "-")
-            self.lbl_sections.setWordWrap(True)
-            form_layout.addRow("Země:", self.lbl_country)
-            form_layout.addRow("Sekce:", self.lbl_sections)
-
-            if self.saved_credentials:
-                self.api_url.setText(self.saved_credentials.get("api_url", ""))
-                if not clear_token:
-                    self.input_token.setText(self.saved_credentials.get("token", ""))
-                else:
-                    self.input_token.setFocus()
+        elif self.saved_credentials:
+            self.api_url.setText(self.saved_credentials.get("api_url", ""))
+            
+            if not clear_token:
+                self.input_token.setText(self.saved_credentials.get("token", ""))
+            else:
+                self.input_token.setFocus()
 
         form_layout.addRow("API:", self.api_url)
         form_layout.addRow("Access token:", self.input_token)
@@ -176,21 +192,23 @@ class MainWindow(QMainWindow):
         self._token_expired_pending = False
         self._expired_upload_context = None
         self._active_upload_owner: dict | None = None
-        self._quarantined_recovery_info: tuple[Path, dict | None] | None = None
+        self._quarantined_recovery_info: tuple[Path, dict | None, str, str | None] | None = None
         self.recovery_file = APP_DIR / "recovery_state.json" 
         
         if self.recovery_file.exists():
             parsed_recovery = None
             try:
-                from api_client import is_valid_recovery_data
                 with open(self.recovery_file, "r", encoding="utf-8") as f:
                     parsed_recovery = json.load(f)
                 if is_valid_recovery_data(parsed_recovery):
                     self.recovery_state = parsed_recovery
                 else:
-                    self._quarantine_invalid_recovery_file(parsed_recovery)
-            except Exception:
-                self._quarantine_invalid_recovery_file(parsed_recovery)
+                    self._quarantine_invalid_recovery_file(
+                        parsed_recovery,
+                        reason="neplatná nebo neúplná struktura záznamu (např. starší formát)",
+                    )
+            except Exception as e:
+                self._quarantine_invalid_recovery_file(parsed_recovery, reason=f"soubor nelze přečíst nebo parsovat ({e})")
         
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self) # načte design z ui_main.py
@@ -273,59 +291,41 @@ class MainWindow(QMainWindow):
         self.is_menu_expanded = not self.is_menu_expanded
         self._apply_menu_state()
         
+    def _run_background_worker(self, worker: LoaderWorker | BuilderWorker, status_msg: str, on_finished) -> None:
+        self.statusBar().showMessage(status_msg)
+        self.set_ui_busy(True)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.worker = worker
+        worker.finished_signal.connect(on_finished)
+        worker.error_signal.connect(self._on_worker_error)
+        worker.finished.connect(self._cleanup_worker)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
     def load_database(self):
         if self.is_busy: return
         file_name, _ = QFileDialog.getOpenFileName(self, "Vyberte soubor", "", "Excel soubory (*.xlsx)")
         if not file_name: return
-        self.statusBar().showMessage("Načítám a validuji databázi, prosím čekejte...")
-        self.set_ui_busy(True)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        self.worker = LoaderWorker(file_name)
-        self.worker.finished_signal.connect(self._on_load_finished)
-        self.worker.error_signal.connect(self._on_worker_error)
-        self.worker.finished.connect(self._cleanup_worker)
-        self.worker.finished.connect(self.worker.deleteLater)
-        self.worker.start()
+        self._run_background_worker(LoaderWorker(file_name), "Načítám a validuji databázi, prosím čekejte...", self._on_load_finished)
                 
     def create_unique_films(self):
         if self.is_busy: return
         if not self.films or not self.category_rules:
             QMessageBox.information(self, "Upozornění", "Nejdříve načtěte data z Excelu.")
             return
-        
         for cb in self.column_checkboxes:
             cb.setChecked(False)
-        
         valid_films = [f for f in self.films if self.current_region in f.region] # Filtruje filmy povolené pro aktuální region
-        self.statusBar().showMessage("Algoritmus hledá optimální unikátní rozvržení...")
-        self.set_ui_busy(True)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        self.worker = BuilderWorker(phase = 1, films = valid_films, category_rules = self.category_rules)
-        self.worker.finished_signal.connect(self._on_phase1_finished)
-        self.worker.error_signal.connect(self._on_worker_error)
-        self.worker.finished.connect(self._cleanup_worker)
-        self.worker.finished.connect(self.worker.deleteLater)
-        self.worker.start()
+        self._run_background_worker(BuilderWorker(phase = 1, films = valid_films, category_rules = self.category_rules), "Algoritmus hledá optimální unikátní rozvržení...", self._on_phase1_finished)
         
     def fill_from_rebuffer(self):
         if self.is_busy: return
         backup_to_use = self.current_layout if self.current_layout else self.phase1_layout
-        
         if not backup_to_use:
             QMessageBox.information(self, "Upozornění", "Doplňování lze spustit až po vytvoření unikátního rozvrhu.")
             return
-        
         valid_films = [f for f in self.films if self.current_region in f.region]
-        self.statusBar().showMessage("Doplňuji prázdná místa z rebufferu...")
-        self.set_ui_busy(True)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        safe_backup = backup_to_use.clone()
-        self.worker = BuilderWorker(phase = 2, films = valid_films, category_rules = self.category_rules, layout_backup = safe_backup)
-        self.worker.finished_signal.connect(self._on_phase2_finished)
-        self.worker.error_signal.connect(self._on_worker_error)
-        self.worker.finished.connect(self._cleanup_worker)
-        self.worker.finished.connect(self.worker.deleteLater)
-        self.worker.start()
+        self._run_background_worker(BuilderWorker(phase = 2, films = valid_films, category_rules = self.category_rules, layout_backup = backup_to_use.clone()), "Doplňuji prázdná místa z rebufferu...", self._on_phase2_finished)
         
     def reset_table(self): # vymaže data v tabulce i v paměti
         if self.is_busy: return
@@ -348,28 +348,11 @@ class MainWindow(QMainWindow):
         discard_previous_recovery = False
 
         if self._has_active_recovery() and isinstance(self.recovery_state, dict):
-            rec_region = str(self.recovery_state.get("homepage", "")).upper()
-            rec_url = self.recovery_state.get("api_url", "")
-            rec_source = self.recovery_state.get("source_id", "-")
-            raw_draft = self.recovery_state.get("draft_id")
-            rec_draft = str(raw_draft) if raw_draft else "nepotvrzeno (přerušeno při vytváření)"
-            done_cnt = len(self.recovery_state.get("completed_sections", []))
-            total_cnt = len(self.recovery_state.get("payload", {}))
-            rec_secs = ", ".join(self.recovery_state.get("payload", {}).keys())
-
+            info = _extract_recovery_summary(self.recovery_state)
             msg_box = QMessageBox(self)
             msg_box.setWindowTitle("Rozpracovaný přenos")
             msg_box.setIcon(QMessageBox.Icon.Question)
-            msg_box.setText(
-                f"Existuje nedokončený přenos:\n\n"
-                f"Server: {rec_url}\n"
-                f"Země: {rec_region}\n"
-                f"Sekce ({total_cnt}): {rec_secs}\n"
-                f"Zdrojová homepage ID: {rec_source}\n"
-                f"Draft ID: {rec_draft}\n"
-                f"Hotových sekcí: {done_cnt} / {total_cnt}\n\n"
-                f"Chcete dokončit tento přenos, nebo zahájit nový přenos?"
-            )
+            msg_box.setText(f"Existuje nedokončený přenos:\n\n" f"Server: {info['api_url']}\n" f"Země: {info['region_upper']}\n" f"Sekce ({info['total_cnt']}): {info['secs_str']}\n" f"Zdrojová homepage ID: {info['source_id']}\n" f"Draft ID: {info['draft_label']}\n" f"Hotových sekcí: {info['done_cnt']} / {info['total_cnt']}\n\n" f"Chcete dokončit tento přenos, nebo zahájit nový přenos?")
             btn_resume = msg_box.addButton("Dokončit přenos", QMessageBox.ButtonRole.AcceptRole)
             btn_new = msg_box.addButton("Nový přenos", QMessageBox.ButtonRole.DestructiveRole)
             msg_box.addButton("Zrušit", QMessageBox.ButtonRole.RejectRole)
@@ -381,22 +364,11 @@ class MainWindow(QMainWindow):
                 self._start_cms_upload(self.recovery_state["homepage"], self.recovery_state["payload"], resume=True)
                 return
             elif clicked == btn_new:
-                selected_ready = bool(
-                    self.phase1_layout
-                    and self.current_layout
-                    and any(cb.isChecked() for cb in self.column_checkboxes)
-                )
+                selected_ready = bool(self.phase1_layout and self.current_layout and any(cb.isChecked() for cb in self.column_checkboxes))
                 if not selected_ready:
-                    confirm_discard = QMessageBox.question(
-                        self,
-                        "Zahodit rozpracovaný přenos",
-                        f"Pro nový přenos zatím nemáte vygenerované rozvržení s vybranými kategoriemi.\n\n"
-                        f"Chcete přesto trvale zahodit záznam o rozpracovaném přenosu (Server: {rec_url}, Draft ID: {rec_draft})?",
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                        QMessageBox.StandardButton.No,
-                    )
+                    confirm_discard = QMessageBox.question(self, "Zahodit rozpracovaný přenos", f"Pro nový přenos zatím nemáte vygenerované rozvržení s vybranými kategoriemi.\n\n" f"Chcete přesto trvale zahodit záznam o rozpracovaném přenosu (Server: {info['api_url']}, Draft ID: {info['draft_label']})?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
                     if confirm_discard == QMessageBox.StandardButton.Yes:
-                        self._clear_recovery_state()
+                        self._clear_recovery_state(expected_owner=self.recovery_state)
                         self.set_ui_busy(False)
                     return
                 discard_previous_recovery = True
@@ -412,26 +384,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Chyba", "Nejprve vyberte alespoň jednu kategorii pro odeslání.")
             return
 
-        payload = {}
-        for col_index in selected_indices:
-            category_name = self.category_rules[col_index].name
-            film_ids = []
-            for row in self.current_layout.id_table:
-                film_id = row[col_index]
-                if film_id is not None:
-                    film_ids.append(film_id)
-            payload[category_name] = film_ids
-
+        payload = {self.category_rules[col_index].name: [row[col_index] for row in self.current_layout.id_table if row[col_index] is not None] for col_index in selected_indices}
         empty_categories = [cat_name for cat_name, film_ids in payload.items() if not film_ids]
+        
         if empty_categories:
             empty_cats_str = ", ".join(empty_categories)
-            question = QMessageBox.question(
-                self,
-                "Prázdné kategorie",
-                f"Následující vybrané kategorie jsou v tabulce prázdné a v CMS se vymaže jejich obsah:\n\n{empty_cats_str}\n\nChcete přesto pokračovat?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
+            question = QMessageBox.question(self,"Prázdné kategorie", f"Následující vybrané kategorie jsou v tabulce prázdné a v CMS se vymaže jejich obsah:\n\n{empty_cats_str}\n\nChcete přesto pokračovat?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
             if question != QMessageBox.StandardButton.Yes:
                 return
 
@@ -449,13 +407,13 @@ class MainWindow(QMainWindow):
         if not self.current_layout: return    
         sel_model = self.ui.tableView.selectionModel()
         if not sel_model: return
-        search_query = _strip_accents(text.lower())
+        search_query = strip_accents(text.lower())
         selection = QItemSelection()
         first_match = None
             
-        for r, row in enumerate(self.current_layout.result_table): # hledá shodu buňku po buňce
-            for c, cell_text in enumerate(row):
-                if cell_text and search_query in _strip_accents(cell_text.lower()):
+        for r, row in enumerate(self.table_model.search_matrix): # hledá shodu buňku po buňce
+            for c, clean_cell in enumerate(row):
+                if clean_cell and search_query in clean_cell:
                     index = self.table_model.index(r, c)
                     selection.select(index, index)
                     if first_match is None:
@@ -469,19 +427,22 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage(f"Film '{text}' nebyl nalezen.", 5000)
             
-    def focus_search(self): # akce při stisku ctrl + f
+    def _ensure_search_ready(self) -> bool:
         if not self.table_model or not self.current_layout or not self.current_layout.used_films:
             QMessageBox.information(self, "Hledání", "Není možné hledat, protože tabulka není načtena, nebo vyplněna.")
+            return False
+        return True
+
+    def focus_search(self): # akce při stisku ctrl + f
+        if not self._ensure_search_ready() or not self.ui.search_field.isEnabled():
             return
-        if not self.ui.search_field.isEnabled(): return
         if self.is_menu_expanded:
             self.ui.search_field.setFocus()
         else:
             self.show_floating_search()
             
     def show_floating_search(self): # zobrazení vyhledávacího políčka v případě, že je manu sbalené
-        if not self.table_model or not self.current_layout or not self.current_layout.used_films:
-            QMessageBox.information(self, "Hledání", "Není možné hledat, protože tabulka není načtena, nebo vyplněna.")
+        if not self._ensure_search_ready():
             return
         if self.ui.search_field.isVisible() and self.ui.search_field.parent() == self.ui.centralwidget:
             self.ui.search_field.setFocus()
@@ -508,35 +469,13 @@ class MainWindow(QMainWindow):
                 
     def set_ui_busy(self, busy: bool): # chrání aplikaci proti zběsilému klikání uživatele - tlačítka se vypnou
         self.is_busy = busy
-                
-        if busy:
-            self.ui.btn_load.setEnabled(False)
-            self.ui.btn_create.setEnabled(False)
-            self.ui.btn_rebuffer.setEnabled(False)
-            self.ui.btn_reset.setEnabled(False)
-            self.ui.btn_send.setEnabled(False)
-            self.ui.btn_exit.setEnabled(False)
-            self.ui.btn_cz.setEnabled(False)
-            self.ui.btn_sk.setEnabled(False)
-            self.ui.btn_lang_collapsed.setEnabled(False)
-            self.ui.search_field.setEnabled(False)
-            self.ui.btn_search.setEnabled(False)
-            for cb in self.column_checkboxes:
-                cb.setEnabled(False)
-        else:
-            self.ui.btn_load.setEnabled(True)
-            self.ui.btn_exit.setEnabled(True)
-            self.ui.btn_create.setEnabled(bool(self.films and self.category_rules))
-            self.ui.btn_rebuffer.setEnabled(bool(self.phase1_layout))
-            self.ui.btn_reset.setEnabled(bool(self.phase1_layout))
-            self.ui.btn_send.setEnabled(bool(self.phase1_layout or self._has_active_recovery()))
-            self.ui.btn_cz.setEnabled(bool(self.films and self.category_rules))
-            self.ui.btn_sk.setEnabled(bool(self.films and self.category_rules))
-            self.ui.btn_lang_collapsed.setEnabled(bool(self.films and self.category_rules))
-            self.ui.search_field.setEnabled(True)
-            self.ui.btn_search.setEnabled(True)
-            for cb in self.column_checkboxes:
-                cb.setEnabled(True)
+        has_db = not busy and bool(self.films and self.category_rules)
+        has_layout = not busy and bool(self.phase1_layout)
+        widget_states = ((self.ui.btn_load, not busy), (self.ui.btn_exit, not busy), (self.ui.search_field, not busy), (self.ui.btn_search, not busy), (self.ui.btn_create, has_db), (self.ui.btn_cz, has_db), (self.ui.btn_sk, has_db), (self.ui.btn_lang_collapsed, has_db), (self.ui.btn_rebuffer, has_layout), (self.ui.btn_reset, has_layout), (self.ui.btn_send, not busy and bool(self.phase1_layout or self._has_active_recovery())))
+        for widget, enabled in widget_states:
+            widget.setEnabled(enabled)
+        for cb in self.column_checkboxes:
+            cb.setEnabled(not busy)
                 
     def closeEvent(self, event): # Pokud aplikace zrovna pracuje na pozadí, nezavře se
         if getattr(self, "is_busy", False):
@@ -681,7 +620,6 @@ class MainWindow(QMainWindow):
                 if should_persist and not self._save_recovery_state(state):
                     error_msg += "\n\nStav přenosu se nepodařilo uložit na disk (nebo na disku již leží jiný rozpracovaný přenos). Chcete-li přenos zopakovat, nezavírejte aplikaci."
             else:
-                from api_client import is_same_recovery_owner
                 if (
                     self.recovery_state
                     and is_same_recovery_owner(self.recovery_state, state)
@@ -803,50 +741,30 @@ class MainWindow(QMainWindow):
         self._expired_upload_context = state
             
     def _apply_menu_state(self): # překreslovaní menu podle toho, jestli je roztažené nebo ne
-        buttons = [self.ui.btn_menu, self.ui.btn_load, self.ui.btn_create, self.ui.btn_rebuffer, self.ui.btn_reset, self.ui.btn_send, self.ui.btn_exit, self.ui.btn_search]
-                
-        if self.is_menu_expanded:
-            new_width = 200
-            self.is_menu_expanded = True
-            self.ui.frame.setStyleSheet(self.STYLE_EXPANDED)
-            for btn in buttons:
-                btn.setIconSize(QSize(20, 20))
-            self.ui.btn_menu.setIcon(self._icon_chevron_left)
-            self.ui.btn_menu.setText("  Skrýt menu")
-            self.ui.btn_exit.setText("  Zavřít aplikaci")
-            self.ui.btn_create.show()
-            self.ui.btn_load.show()
-            self.ui.btn_rebuffer.show()
-            self.ui.btn_reset.show()
-            self.ui.btn_send.show()
+        expanded = self.is_menu_expanded
+        new_width = 200 if expanded else 50
+        icon_px = 20 if expanded else 30
+        self.ui.frame.setStyleSheet(self.STYLE_EXPANDED if expanded else self.STYLE_COLLAPSED)
+
+        for btn in (self.ui.btn_menu, self.ui.btn_load, self.ui.btn_create, self.ui.btn_rebuffer, self.ui.btn_reset, self.ui.btn_send, self.ui.btn_exit, self.ui.btn_search):
+            btn.setIconSize(QSize(icon_px, icon_px))
+
+        self.ui.btn_menu.setIcon(self._icon_chevron_left if expanded else self._icon_bars)
+        self.ui.btn_menu.setText("  Skrýt menu" if expanded else "")
+        self.ui.btn_exit.setText("  Zavřít aplikaci" if expanded else "")
+
+        if expanded:
             self.ui.search_field.setStyleSheet(self.STYLE_SEARCH_FIELD_STATIC)
             self.ui.verticalLayout.insertWidget(7, self.ui.search_field)
-            self.ui.search_field.show()
-            self.ui.btn_search.hide()
-            self.ui.widget_lang_expanded.show()
-            self.ui.btn_lang_collapsed.hide()
-            app = QApplication.instance() # vrací odkaz na objekt aplikace, který vznikl v main.py
+            app = QApplication.instance()
             if app:
                 app.removeEventFilter(self)
-        else:
-            new_width = 50
-            self.is_menu_expanded = False
-            self.ui.frame.setStyleSheet(self.STYLE_COLLAPSED)
-            for btn in buttons:
-                btn.setIconSize(QSize(30, 30))
-            self.ui.btn_menu.setIcon(self._icon_bars)
-            self.ui.btn_menu.setText("")
-            self.ui.btn_exit.setText("")
-            self.ui.btn_create.hide()
-            self.ui.btn_load.hide()
-            self.ui.btn_rebuffer.hide()
-            self.ui.btn_reset.hide()
-            self.ui.btn_send.hide()
-            self.ui.search_field.hide()
-            self.ui.btn_search.show()
-            self.ui.widget_lang_expanded.hide()
-            self.ui.btn_lang_collapsed.show()
-                
+
+        for w in (self.ui.btn_create, self.ui.btn_load, self.ui.btn_rebuffer, self.ui.btn_reset, self.ui.btn_send, self.ui.search_field, self.ui.widget_lang_expanded):
+            w.setVisible(expanded)
+        for w in (self.ui.btn_search, self.ui.btn_lang_collapsed):
+            w.setVisible(not expanded)
+
         self.ui.frame.setMinimumWidth(new_width)
         self.ui.frame.setMaximumWidth(new_width)
         self._update_lang_buttons_style()
@@ -866,16 +784,19 @@ class MainWindow(QMainWindow):
         
         for f in valid_films:
             films_by_title.setdefault(" ".join(f.title.lower().split()), f)
-        
+            
+        cols_by_id: dict[int, list[int]] = {}
+        for row in new_layout.id_table:
+            for c_idx, f_id in enumerate(row):
+                if f_id is not None:
+                    cols_by_id.setdefault(f_id, []).append(c_idx)
+                    
         for r_idx in range(len(new_layout.id_table)):
             for c_idx in range(len(new_layout.id_table[r_idx])):
                 f_id = new_layout.id_table[r_idx][c_idx]
                 
                 if f_id is not None and f_id not in valid_ids: # checkuje, jestli daný film může být i na homepage nového státu
-                    old_title = new_layout.result_table[r_idx][c_idx]
-                    old_title_lower = " ".join(old_title.lower().split())
-                    base_title = old_title_lower
-                    
+                    base_title = " ".join(new_layout.result_table[r_idx][c_idx].lower().split())
                     for suffix in [" cz", "-cz", " (cz)", " sk", "-sk", " (sk)"]: # Zbaví se koncovky starého názvu (např. "-cz")
                         if base_title.endswith(suffix):
                             base_title = base_title[:-len(suffix)].strip()
@@ -883,32 +804,19 @@ class MainWindow(QMainWindow):
                             if base_title.endswith("-"):
                                 base_title = base_title[:-1].strip()
                             break
-                    # Výroba variant s koncovkou novou (např. "-sk")        
-                    target_1 = f"{base_title} {new_region}"
-                    target_2 = f"{base_title} ({new_region})"
-                    target_3 = f"{base_title}-{new_region}"
-                    target_4 = f"{base_title} - {new_region}"
-                    # Prohledá slovenské filmy a najde ten, co odpovídá vygenerovanému názvu
-                    replacement = None
-                    for candidate in (target_1, target_2, target_3, target_4, base_title):
-                        if candidate in films_by_title:
-                            replacement = films_by_title[candidate]
-                            break
-                        
+                    candidates = (f"{base_title} {new_region}", f"{base_title} ({new_region})", f"{base_title}-{new_region}", f"{base_title} - {new_region}", base_title) # Výroba variant s koncovkou novou (např. "-sk")        
+                    replacement = next((films_by_title[c] for c in candidates if c in films_by_title), None) # Prohledá slovenské filmy a najde ten, co odpovídá vygenerovanému názvu          
                     success = False
+                    
                     if replacement: # Pokud nalezen, zkontroluje, zda film opravdu žánrově spadá i do tohoto konkrétního sloupce
                         cat_name = self.category_rules[c_idx].name
                         if cat_name in replacement.categories:
-                            existing_cols = []
-                            for r_check in range(len(new_layout.id_table)):
-                                for c_check in range(len(new_layout.id_table[r_check])):
-                                    if new_layout.id_table[r_check][c_check] == replacement.id:
-                                        existing_cols.append(c_check)
-                                    
+                            existing_cols = cols_by_id.get(replacement.id, ())
                             if len(existing_cols) < 2 and not any(abs(c_idx - col) < 4 for col in existing_cols): # pravidlo vzdálenosti (max 2 výskyty stejného filmu a minimálně 4 pozice od sebe)
                                 new_layout.id_table[r_idx][c_idx] = replacement.id
                                 new_layout.result_table[r_idx][c_idx] = replacement.title
                                 new_layout.used_films.add(replacement.id)
+                                cols_by_id.setdefault(replacement.id, []).append(c_idx)
                                 success = True
                                 
                     if not success: # Pokud náhradní film neexistuje (nebo porušil distanční pravidlo), zůstane pole prázdné
@@ -933,8 +841,7 @@ class MainWindow(QMainWindow):
         return new_layout
     
     def _on_search_click(self, event): # pokud uživatel klikne myší do vyhledávacího pole
-        if not self.table_model or not self.current_layout or not self.current_layout.used_films:
-            QMessageBox.information(self, "Hledání", "Není možné hledat, protože tabulka není načtena, nebo vyplněna.")
+        if not self._ensure_search_ready():
             self.setFocus() # neumožní psát
             return
         self._original_mouse_press(event) # umožní psát
@@ -983,18 +890,19 @@ class MainWindow(QMainWindow):
             self.progress_dialog.deleteLater()
             self.progress_dialog = None
             
-    def _quarantine_invalid_recovery_file(self, parsed_data: object = None) -> None:
+    def _quarantine_invalid_recovery_file(self, parsed_data: object = None, reason: str = "neplatný formát záznamu") -> None:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_path = self.recovery_file.with_name(f"recovery_state.invalid_{ts}.json")
         counter = 1
         while backup_path.exists():
             backup_path = self.recovery_file.with_name(f"recovery_state.invalid_{ts}_{counter}.json")
             counter += 1
+        clean_parsed = parsed_data if isinstance(parsed_data, dict) else None
         try:
             os.replace(str(self.recovery_file), str(backup_path))
-            self._quarantined_recovery_info = (backup_path, parsed_data if isinstance(parsed_data, dict) else None)
-        except OSError:
-            self._quarantined_recovery_info = (self.recovery_file, parsed_data if isinstance(parsed_data, dict) else None)
+            self._quarantined_recovery_info = (backup_path, clean_parsed, reason, None)
+        except OSError as move_err:
+            self._quarantined_recovery_info = (self.recovery_file, clean_parsed, reason, str(move_err))
 
     def _clear_recovery_state(self, expected_owner: dict | None = None):
         owner = expected_owner if isinstance(expected_owner, dict) else self.recovery_state
@@ -1004,7 +912,6 @@ class MainWindow(QMainWindow):
                 can_unlink = False
             else:
                 try:
-                    from api_client import is_same_recovery_owner, is_valid_recovery_data
                     with open(self.recovery_file, "r", encoding="utf-8") as f:
                         disk_data = json.load(f)
                     if not is_same_recovery_owner(disk_data, owner):
@@ -1021,14 +928,11 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
         elif isinstance(self.recovery_state, dict) and isinstance(owner, dict):
-            from api_client import is_same_recovery_owner
             if is_same_recovery_owner(self.recovery_state, owner):
                 self.recovery_state = None
 
     def _has_active_recovery(self) -> bool:
-        return isinstance(self.recovery_state, dict) and bool(
-            self.recovery_state.get("draft_id") or self.recovery_state.get("post_in_flight")
-        )
+        return isinstance(self.recovery_state, dict) and bool(self.recovery_state.get("draft_id") or self.recovery_state.get("post_in_flight"))
 
     def _on_worker_state_persisted(self, persisted_state: dict):
         if persisted_state:
@@ -1040,7 +944,6 @@ class MainWindow(QMainWindow):
     def _save_recovery_state(self, state):
         if not isinstance(state, dict):
             return False
-        from api_client import clean_persisted_state, save_recovery_file_atomic, is_valid_recovery_data, is_same_recovery_owner
         clean_state = clean_persisted_state(state)
         if not is_valid_recovery_data(clean_state):
             return False
@@ -1064,16 +967,8 @@ class MainWindow(QMainWindow):
         if self.sender() == self.download_worker:
             self.download_worker = None
 
-    def _start_cms_upload(
-        self,
-        region,
-        payload,
-        clear_token: bool = False,
-        resume: bool = False,
-        discard_previous_recovery: bool = False,
-    ):
+    def _start_cms_upload(self, region, payload, clear_token: bool = False, resume: bool = False, discard_previous_recovery: bool = False,):
         if self.is_busy: return
-
         active_recovery = copy.deepcopy(self.recovery_state) if resume and self._has_active_recovery() else None
         if resume and not active_recovery:
             QMessageBox.warning(self, "Chyba", "Data pro dokončení přenosu nejsou k dispozici.")
@@ -1089,14 +984,7 @@ class MainWindow(QMainWindow):
             self.set_ui_busy(True)
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             from api_client import ApiWorker
-            self.worker = ApiWorker(
-                self.current_api_url,
-                self.current_token,
-                region,
-                payload,
-                active_recovery,
-                recovery_file=self.recovery_file,
-            )
+            self.worker = ApiWorker(self.current_api_url, self.current_token, region, payload, active_recovery, recovery_file=self.recovery_file)
             self._active_upload_owner = copy.deepcopy(active_recovery) if active_recovery else copy.deepcopy(self.worker.state)
             self.worker.status_info.connect(self._on_worker_status)
             self.worker.state_persisted.connect(self._on_worker_state_persisted)
@@ -1109,7 +997,7 @@ class MainWindow(QMainWindow):
 
     def _check_startup_recovery(self):
         if self._quarantined_recovery_info is not None:
-            q_path, q_data = self._quarantined_recovery_info
+            q_path, q_data, q_reason, q_move_err = self._quarantined_recovery_info
             self._quarantined_recovery_info = None
             details = ""
             if isinstance(q_data, dict):
@@ -1117,36 +1005,18 @@ class MainWindow(QMainWindow):
                 q_reg = str(q_data.get("homepage") or "-").upper()
                 q_draft = q_data.get("draft_id") if q_data.get("draft_id") is not None else "neuvedeno"
                 details = f"\n\nNalezené údaje ze souboru:\nServer: {q_url}\nZemě: {q_reg}\nDraft ID: {q_draft}"
-            QMessageBox.warning(
-                self,
-                "Neplatný nebo starší soubor obnovy",
-                f"Byl nalezen starší nebo poškozený záznam o přerušeném přenosu, u kterého nelze bezpečně pokračovat automaticky.\n\n"
-                f"Soubor NEBYL smazán – byl přesunut do zálohy:\n{q_path}"
-                f"{details}\n\n"
-                f"Zkontrolujte prosím stav rozpracovaného draftu ručně přímo v CMS.",
-            )
+            if q_move_err is None:
+                location_note = f"Soubor NEBYL smazán – byl přesunut do zálohy:\n{q_path}"
+            else:
+                location_note = ( f"Soubor NEBYL smazán, ale přesun do zálohy se nezdařil ({q_move_err}).\n" f"Zůstal ponechán na původní cestě:\n{q_path}")
+            QMessageBox.warning(self,"Neplatný nebo starší soubor obnovy", f"Byl nalezen záznam o přerušeném přenosu, u kterého nelze bezpečně pokračovat automaticky.\n" f"Příčina: {q_reason}.\n\n" f"{location_note}" f"{details}\n\n" f"Zkontrolujte prosím stav rozpracovaného draftu ručně přímo v CMS.")
 
         if self._has_active_recovery() and isinstance(self.recovery_state, dict):
-            region = str(self.recovery_state.get("homepage", "")).upper()
-            api_url = self.recovery_state.get("api_url", "")
-            source_id = self.recovery_state.get("source_id", "-")
-            raw_draft = self.recovery_state.get("draft_id")
-            draft_label = str(raw_draft) if raw_draft else "nepotvrzeno (přerušeno při vytváření)"
-            rec_payload = self.recovery_state.get("payload", {})
-            secs_label = ", ".join(rec_payload.keys()) if isinstance(rec_payload, dict) else "-"
-
+            info = _extract_recovery_summary(self.recovery_state)
             msg_box = QMessageBox(self)
             msg_box.setWindowTitle("Dokončení přenosu")
             msg_box.setIcon(QMessageBox.Icon.Question)
-            msg_box.setText(
-                f"Byl nalezen přerušený přenos do CMS:\n\n"
-                f"Server: {api_url}\n"
-                f"Země: {region}\n"
-                f"Sekce: {secs_label}\n"
-                f"Zdrojová homepage ID: {source_id}\n"
-                f"Draft ID: {draft_label}\n\n"
-                f"Chcete přenos dokončit nyní, odložit jej na později, nebo záznam o obnově trvale zahodit?"
-            )
+            msg_box.setText(f"Byl nalezen přerušený přenos do CMS:\n\n" f"Server: {info['api_url']}\n" f"Země: {info['region_upper']}\n" f"Sekce: {info['secs_str']}\n" f"Zdrojová homepage ID: {info['source_id']}\n" f"Draft ID: {info['draft_label']}\n\n" f"Chcete přenos dokončit nyní, odložit jej na později, nebo záznam o obnově trvale zahodit?")
             btn_resume = msg_box.addButton("Dokončit přenos", QMessageBox.ButtonRole.AcceptRole)
             btn_later = msg_box.addButton("Odložit na později", QMessageBox.ButtonRole.RejectRole)
             btn_discard = msg_box.addButton("Trvale zahodit", QMessageBox.ButtonRole.DestructiveRole)
@@ -1158,24 +1028,14 @@ class MainWindow(QMainWindow):
             if clicked == btn_resume:
                 self._start_cms_upload(self.recovery_state["homepage"], self.recovery_state["payload"], resume=True)
             elif clicked == btn_discard:
-                confirm = QMessageBox.question(
-                    self,
-                    "Potvrdit zahození obnovy",
-                    f"Opravdu chcete trvale smazat lokální záznam o přerušeném přenosu?\n\n"
-                    f"V CMS ({api_url}) mohl zůstat rozpracovaný draft ({draft_label}).",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
-                )
+                confirm = QMessageBox.question(self, "Potvrdit zahození obnovy", f"Opravdu chcete trvale smazat lokální záznam o přerušeném přenosu?\n\n" f"V CMS ({info['api_url']}) mohl zůstat rozpracovaný draft ({info['draft_label']}).", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
                 if confirm == QMessageBox.StandardButton.Yes:
                     self._clear_recovery_state(expected_owner=self.recovery_state)
                     self.set_ui_busy(False)
                 else:
                     self.statusBar().showMessage("Záznam o rozpracovaném přenosu byl ponechán na později.", 5000)
             else:
-                self.statusBar().showMessage(
-                    "Dokončení přenosu bylo odloženo. Pokračovat můžete tlačítkem 'Odeslat do CMS'.",
-                    6000,
-                )
+                self.statusBar().showMessage("Dokončení přenosu bylo odloženo. Pokračovat můžete tlačítkem 'Odeslat do CMS'.", 6000)
                 
     def _start_update_check(self):
         if not self.isVisible(): return # kdyby uživatel okno zavřel v prvních milisekundách, kontrola se ani nespustí

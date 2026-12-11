@@ -1,6 +1,10 @@
+from __future__ import annotations
+from typing import TYPE_CHECKING
 import data_types as dt
-import networkx as nx
 import random
+
+if TYPE_CHECKING:
+    import networkx as nx
 
 MIN_SPACING = 4
 
@@ -9,6 +13,7 @@ def _build_flow_graph(films: list[dt.Film], category_rules: list[dt.CategoryRule
         film_to_col = {}
         
     total_films = len(films)
+    import networkx as nx
     G = nx.DiGraph()
     G.add_node("S", demand=-total_films) #přidá uzel, S = source, záporný demand označuje "zdroj" a číslo určí počet dodaných jednotek
     G.add_node("T", demand=total_films) #přidá uzel, T = terminal (spotřebitel), kladný demand označuje "spotřebitele" a číslo určí počet požadovaných jednotek
@@ -101,6 +106,7 @@ def generate_layout(films: list[dt.Film], category_rules: list[dt.CategoryRule])
     G = _build_flow_graph(sorted_films, category_rules, capacities, film_to_col, spacing=0)
     
     try:
+        import networkx as nx
         flow_dict = nx.min_cost_flow(G)
     except Exception as e:
         raise RuntimeError(f"Chyba v NetworkX (Fáze 1): {e}")
@@ -140,6 +146,7 @@ def refill_empty_slots(layout: dt.LayoutResult, films: list[dt.Film], category_r
     G = _build_flow_graph(shuffled_films, category_rules, remaining_caps, film_to_col, spacing = MIN_SPACING)
     
     try:
+        import networkx as nx
         flow_dict = nx.min_cost_flow(G)
     except Exception as e:
         raise RuntimeError(f"Chyba v NetworkX (Fáze 2): {e}")

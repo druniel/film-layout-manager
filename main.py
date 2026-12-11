@@ -23,12 +23,27 @@ class CustomSplashScreen(QSplashScreen):
 def main():
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(get_resource_path("img/filmana-layout-dark-tile.ico")))
-    APP_DIR.mkdir(parents=True, exist_ok=True)
-    instance_lock = QLockFile(str(APP_DIR / "filmana.lock"))
+    lock_path = APP_DIR / "filmana.lock"
+    try:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+    except  OSError as e:
+        QMessageBox.critical(None, "Chyba zámku aplikace", f"Nepodařilo se připravit složku pro soubor zámku:\n{lock_path}\n\nPříčina: {e}")
+        sys.exit()
+    instance_lock = QLockFile(str(lock_path))
     instance_lock.setStaleLockTime(0)
+    
     if not instance_lock.tryLock(100):
-        QMessageBox.warning(None, "Aplikace již běží", "Filmana GRF je již spuštěn v jiném okně.\n" "Pro bezpečnost přenosů do CMS lze mít současně otevřenou jen jednu instanci aplikace.")
-        sys.exit(0)
+        lock_err = instance_lock.error()
+        
+        if lock_err == QLockFile.LockError.LockFailedError:
+            QMessageBox.warning(None, "Aplikace již běží", "Filmana GRF je již spuštěn v jiném okně.\n" "Pro bezpečnost přenosů do CMS lze mít současně otevřenou jen jednu instanci aplikace.")
+            sys.exit(0)
+        if lock_err == QLockFile.LockError.PermissionError:
+            cause = "Nedostatečná oprávnění k zápisu souboru zámku."
+        else:
+            cause = f"Chyba souborového systému při vytváření souboru zámku (kód: {lock_err})."
+        QMessageBox.critical(None, "Chyba zámku aplikace", f"Nepodařilo se vytvořit soubor zámku aplikace:\n{lock_path}\n\nPříčina: {cause}")
+        sys.exit()
     try:
         splash = CustomSplashScreen(get_resource_path("img/splash_400.png"))
         splash.show()

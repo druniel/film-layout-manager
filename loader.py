@@ -1,4 +1,3 @@
-import openpyxl
 import random
 import math
 from decimal import Decimal, InvalidOperation
@@ -111,7 +110,7 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
     seen_titles_by_region: dict[str, set[str]] = {"cz": set(), "sk": set()}
     
     capacity_exceptions = {"Plná velikost 1": 1, "Plná velikost 2": 1, "Plná velikost 3": 1, "Náš výběr": 5}
-    
+    import openpyxl
     try:
         wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
     except Exception as e:
