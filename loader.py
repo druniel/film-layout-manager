@@ -108,12 +108,10 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
     valid_films = []
     seen_ids = set()
     seen_titles_by_region: dict[str, set[str]] = {"cz": set(), "sk": set()}
-    
-    capacity_exceptions = {"Plná velikost 1": 1, "Plná velikost 2": 1, "Plná velikost 3": 1, "Náš výběr": 5}
     import openpyxl
     try:
         wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
-    except Exception as e:
+    except Exception:
         raise ValueError("Vybraný soubor nelze načíst. Ujistěte se, že jde o platnou databázi filmů ve formátu Excel.")
     
     try:
@@ -150,7 +148,7 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
                 continue
         
             priority = _parse_exact_int(raw_prio_val)
-            if priority is None or not (1 <= priority <= 4):
+            if priority is None or not (dt.MIN_PRIORITY <= priority <= dt.MAX_PRIORITY):
                 ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - Priorita musí být celé číslo v rozsahu 1-4.")
                 continue
         
@@ -182,10 +180,10 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
         raise ValueError("Databáze neobsahuje žádný platný film k zařazení.")
     
     random.shuffle(valid_films)
-    category_rules = [dt.CategoryRule(name = cat, capacity = capacity_exceptions.get(cat, 10)) for cat in categories]
+    category_rules = [dt.CategoryRule(name = cat, capacity = dt.CAPACITY_EXCEPTIONS.get(cat, dt.MAX_ROWS)) for cat in categories]
     
     for rule in category_rules:
-        if not 0 <= rule.capacity <= 10:
+        if not 0 <= rule.capacity <= dt.MAX_ROWS:
             raise ValueError(f"Kapacita kategorie '{rule.name}' je nastavena na {rule.capacity}, ale systémový limit je 0 až 10 okýnek.")
         
     return valid_films, category_rules, ignored_films

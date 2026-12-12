@@ -5,14 +5,22 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-TRANSIENT_STATE_KEYS = ("preserve_recovery", "conflict_detected", "draft_invalidated", "post_uncertain", "uncertain_draft_id", "persist_failed")
+TRANSIENT_STATE_KEYS = ("preserve_recovery", "conflict_detected", "draft_invalidated", "post_uncertain", "uncertain_draft_id", "persist_failed", "existing_recoverable_draft", "restore_failed")
 
 def clean_persisted_state(state: dict[str, Any]) -> dict[str, Any]:
     return {k: copy.deepcopy(v) for k, v in state.items() if k not in TRANSIENT_STATE_KEYS}
 
-def save_recovery_file_atomic(file_path: Path, state: dict[str, Any]) -> None:
-    clean_state = clean_persisted_state(state)
-    payload_text = json.dumps(clean_state, ensure_ascii=False, indent=4)
+def extract_recovery_owner(state: dict[str, Any]) -> dict[str, Any]:
+    raw_payload = state.get("payload")
+    if isinstance(raw_payload, dict):
+        payload_copy = {str(k): list(v) for k, v in raw_payload.items() if isinstance(v, list)}
+    else:
+        payload_copy = raw_payload
+    return {"operation_id": state.get("operation_id"), "api_url": state.get("api_url"), "homepage": state.get("homepage"), "source_id": state.get("source_id"), "draft_id": state.get("draft_id"), "payload": payload_copy}
+
+def save_recovery_file_atomic(file_path: Path, state: dict[str, Any], already_clean: bool = False ) -> None:
+    clean_state = state if already_clean else clean_persisted_state(state)
+    payload_text = json.dumps(clean_state, ensure_ascii=False, separators=(",", ":"))
     file_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -94,4 +102,25 @@ def is_valid_recovery_data(data: Any) -> bool:
             return False
     elif not (type(rec_draft) is int and rec_draft > 0 and rec_draft != rec_source):
         return False
+    prev_rec = data.get("previous_recovery")
+    if prev_rec is not None:
+        if not post_in_flight:
+            return False
+        if not isinstance(prev_rec, dict) or "previous_recovery" in prev_rec or not is_valid_recovery_data(prev_rec):
+            return False
     return _is_valid_map_and_snaps(data, rec_payload, rec_done)
+
+def has_nested_recovery_backup(state: Any) -> bool:
+    return isinstance(state, dict) and bool(state.get("post_in_flight")) and isinstance(state.get("previous_recovery"), dict)
+
+def select_confirmed_backup(state: Any) -> dict[str, Any]:
+    if not isinstance(state, dict) or not is_valid_recovery_data(state):
+        raise ValueError("Původní záznam obnovy má neplatný formát; nahrazení bylo zablokováno.")
+    if has_nested_recovery_backup(state):
+        raise ValueError(
+            "Nelze zahájit další nový přenos, dokud není vyřešen předchozí neověřený pokus se zálohou rozpracovaného přenosu. "
+            "Nejprve zkontrolujte stav v CMS a zvolte 'Dokončit přenos' nebo 'Vrátit původní přenos'."
+        )
+    clean_backup = clean_persisted_state(state)
+    clean_backup.pop("previous_recovery", None)
+    return clean_backup

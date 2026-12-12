@@ -1,5 +1,12 @@
 from dataclasses import dataclass, field
 
+MAX_ROWS = 10
+MIN_SPACING = 4
+MAX_OCCURRENCES = 2
+MIN_PRIORITY = 1
+MAX_PRIORITY = 4
+CAPACITY_EXCEPTIONS = {"Plná velikost 1": 1, "Plná velikost 2": 1, "Plná velikost 3": 1, "Náš výběr": 5}
+
 @dataclass(frozen=True, slots=True) #díky dekorátoru není třeba psát __init__ protože si to python vytvoří sám na pozadí, frozen zaručuje, že objekt po vytvoření nelze nijak měnit; pevný slot v paměti místo dynamického dict
 class Film:
     id: int

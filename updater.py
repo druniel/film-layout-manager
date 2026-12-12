@@ -293,6 +293,7 @@ class UpdateDownloadWorker(QThread):
 
                 hasher = hashlib.sha256()
                 downloaded = 0
+                last_progress = -1
                 with open(part_path, "wb") as f:
                     for chunk in response.iter_content(chunk_size=8192):
                         if self._is_cancelled:
@@ -305,7 +306,9 @@ class UpdateDownloadWorker(QThread):
                             hasher.update(chunk)
                             if total_size > 0:
                                 progress = min(100, int((downloaded / total_size) * 100))
-                                self.progress_signal.emit(progress)
+                                if progress != last_progress:
+                                    last_progress = progress
+                                    self.progress_signal.emit(progress)
                     if not self._is_cancelled:
                         f.flush()
                         os.fsync(f.fileno())
@@ -334,3 +337,18 @@ class UpdateDownloadWorker(QThread):
     def _cleanup_staging(self, staging_dir: str | None):
         if staging_dir and os.path.exists(staging_dir):
             shutil.rmtree(staging_dir, ignore_errors=True)
+            
+class InstallerVerifyWorker(QThread):
+    verified_signal = Signal(str)
+    error_signal = Signal(str)
+    
+    def __init__(self, file_path: str):
+        super().__init__()
+        self.file_path = file_path
+        
+    def run(self):
+        try:
+            verify_installer_signature(self.file_path)
+            self.verified_signal.emit(self.file_path)
+        except Exception as e:
+            self.error_signal.emit(str(e))

@@ -1,0 +1,230 @@
+import json
+import time
+import copy
+import uuid
+import requests
+import security
+from pathlib import Path
+from typing import Any
+from requests.exceptions import HTTPError, RequestException
+from PySide6.QtCore import QThread, Signal
+from recovery_store import clean_persisted_state, save_recovery_file_atomic, is_same_recovery_owner, is_valid_recovery_data, has_nested_recovery_backup, select_confirmed_backup
+from api_exceptions import TokenExpiredError, UncertainRequestError, DeterministicHttpError, _PutAlreadyApplied
+
+class ApiHttpWorker(QThread):
+    success = Signal(str)
+    error = Signal(str, dict)
+    token_expired = Signal(dict)
+    status_info = Signal(str)
+    state_persisted = Signal(dict)
+    
+    def __init__(self, api_url, token, homepage, payload, recovery_state = None, recovery_file: Path | str | None = None, replaceable_owner: dict[str, Any] | None = None):
+        super().__init__()
+        self.api_url = api_url.strip().rstrip("/")
+        self.token = token
+        self.homepage = homepage
+        self.payload = payload
+        self.is_recovery = recovery_state is not None
+        self.recovery_input = copy.deepcopy(recovery_state)
+        self.replaceable_owner = copy.deepcopy(replaceable_owner) if (recovery_state is None and isinstance(replaceable_owner, dict)) else None
+        self._backup_recovery: dict[str, Any] | None = None
+        self._replacement_block_reason: str | None = None
+        if self.replaceable_owner is not None:
+            if has_nested_recovery_backup(self.replaceable_owner):
+                self._replacement_block_reason = (
+                    "Nelze zahájit další nový přenos, dokud není vyřešen předchozí neověřený pokus se zálohou rozpracovaného přenosu. "
+                    "Nejprve zkontrolujte stav v CMS a zvolte 'Dokončit přenos' nebo 'Vrátit původní přenos'."
+                )
+            elif is_valid_recovery_data(self.replaceable_owner):
+                self._backup_recovery = select_confirmed_backup(self.replaceable_owner)
+        self.recovery_file = Path(recovery_file) if recovery_file is not None else (security.APP_DIR / "recovery_state.json")
+        self._last_etag: str | None = None
+        self._session: requests.Session | None = None
+        self._template_section_ids: set[int] = set()
+        self._template_sections_raw: list[dict[str, Any]] = []
+        self._template_details_by_cat: dict[str, dict[str, Any]] = {}
+        self._raw_template_detail_by_id: dict[int, dict[str, Any]] = {}
+        self._operation_id: str = (recovery_state["operation_id"] if isinstance(recovery_state, dict) and isinstance(recovery_state.get("operation_id"), str) and recovery_state["operation_id"].strip()else uuid.uuid4().hex)
+        self.state: dict[str, Any]
+        if not self.is_recovery:
+            self.state = {"operation_id": self._operation_id, "source_id": None, "draft_id": None, "post_in_flight": False, "in_flight_section": None, "completed_sections": [], "section_map": None, "section_snapshots": {}, "completed_snapshots": {}, "api_url": self.api_url, "homepage": self.homepage, "payload": self.payload,}
+        else:
+            self.state = {"preserve_recovery": True}
+    
+    def _check_recovery_file_ownership(self, allow_replaceable: bool = False) -> bool:
+        if not self.recovery_file.exists():
+            return True
+        try:
+            existing = json.loads(self.recovery_file.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        compare_target = self.recovery_input if (self.is_recovery and isinstance(self.recovery_input, dict)) else self.state
+        if is_same_recovery_owner(existing, compare_target):
+            return True
+        if allow_replaceable and not self.is_recovery and isinstance(self.replaceable_owner, dict):
+            return is_same_recovery_owner(existing, self.replaceable_owner)
+        return False
+    
+    def _persist_state(self) -> None:
+        if self._replacement_block_reason is not None:
+            self.state["preserve_recovery"] = True
+            self.state["persist_failed"] = True
+            raise Exception(self._replacement_block_reason)
+
+        if self.recovery_file.exists():
+            if not self._check_recovery_file_ownership(allow_replaceable=True):
+                if self.state.get("draft_id") is None and not self.state.get("post_in_flight"):
+                    self.state["preserve_recovery"] = True
+                self.state["persist_failed"] = True
+                raise Exception("Na disku již existuje jiný uložený rozpracovaný přenos. Zápis byl zastaven, aby nedošlo k přepsání cizí obnovy.")
+            if not self.is_recovery and isinstance(self.replaceable_owner, dict):
+                try:
+                    existing = json.loads(self.recovery_file.read_text(encoding="utf-8"))
+                except Exception:
+                    existing = None
+                if isinstance(existing, dict) and is_same_recovery_owner(existing, self.replaceable_owner):
+                    try:
+                        self._backup_recovery = select_confirmed_backup(existing)
+                    except ValueError as ve:
+                        if self.state.get("draft_id") is None:
+                            self.state["preserve_recovery"] = True
+                        self.state["persist_failed"] = True
+                        raise Exception(str(ve))
+
+        clean_state = clean_persisted_state(self.state)
+        if clean_state.get("post_in_flight") and clean_state.get("draft_id") is None and isinstance(self._backup_recovery, dict):
+            clean_state["previous_recovery"] = copy.deepcopy(self._backup_recovery)
+        elif clean_state.get("draft_id") is not None:
+            clean_state.pop("previous_recovery", None)
+
+        try:
+            save_recovery_file_atomic(self.recovery_file, clean_state, already_clean=True)
+        except Exception as e:
+            if (self.replaceable_owner is not None or self._backup_recovery is not None) and self.state.get("draft_id") is None and not self.state.get("post_in_flight"):
+                self.state["preserve_recovery"] = True
+            self.state["persist_failed"] = True
+            raise Exception(f"Kritická chyba ukládání stavu přenosu na disk: {e}")
+
+        if "previous_recovery" in clean_state:
+            self.state["previous_recovery"] = copy.deepcopy(clean_state["previous_recovery"])
+        else:
+            self.state.pop("previous_recovery", None)
+
+        if clean_state.get("draft_id") is not None:
+            self.replaceable_owner = None
+            self._backup_recovery = None
+        self.state_persisted.emit(clean_state)
+
+    def _restore_or_clear_persisted_state(self, preserve_note: bool = True) -> None:
+        if not isinstance(self._backup_recovery, dict):
+            self._clear_persisted_state()
+            return
+        restored = copy.deepcopy(self._backup_recovery)
+        if self.recovery_file.exists() and not self._check_recovery_file_ownership(allow_replaceable=True):
+            return
+        try:
+            save_recovery_file_atomic(self.recovery_file, restored, already_clean=True)
+        except OSError:
+            self.state["persist_failed"] = True
+            self.state["restore_failed"] = True
+            return
+        if preserve_note:
+            self.state["preserve_recovery"] = True
+        self.state_persisted.emit(restored)
+    
+    def _clear_persisted_state(self) -> None:
+        if self.recovery_file.exists() and not self._check_recovery_file_ownership():
+            return
+        try:
+            self.recovery_file.unlink(missing_ok=True)
+        except OSError:
+            self.state["persist_failed"] = True
+            return
+        self.state_persisted.emit({})
+    
+    def _invalidate_draft_state(self) -> None:
+        if self._backup_recovery is not None and self.state.get("draft_id") is None:
+            self._restore_or_clear_persisted_state(preserve_note=False)
+        else:
+            self._clear_persisted_state()
+        self.state["draft_id"] = None
+        self.state["source_id"] = None
+        self.state["post_in_flight"] = False
+        self.state["in_flight_section"] = None
+        self.state["completed_sections"] = []
+        self.state["section_map"] = None
+        self.state["section_snapshots"] = {}
+        self.state["completed_snapshots"] = {}
+        self.state.pop("conflict_detected", None)
+        self.state["draft_invalidated"] = True
+        
+    def _make_request(self, method: str, endpoint: str, retry: bool = True, before_retry = None, **kwargs):
+        url = f"{self.api_url}{endpoint}"
+            
+        if self._session is None and "headers" not in kwargs:
+            kwargs["headers"] = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json", "Accept-Language": "cs"}
+                
+        max_retries = 3 if retry else 1
+        last_error = None
+            
+        for attempt in range(max_retries):
+            if attempt > 0 and callable(before_retry):
+                try:
+                    before_retry()
+                except _PutAlreadyApplied:
+                    return {}
+            try:
+                requester = self._session if self._session is not None else requests
+                response = requester.request(method, url, timeout = 10, **kwargs)
+                response.raise_for_status()
+                self._last_etag = response.headers.get("ETag")
+                return response.json()
+            except HTTPError as e:
+                if e.response is None:
+                    raise UncertainRequestError(f"Chyba komunikace (bez odpovědi serveru): {e}")
+                status = e.response.status_code
+                err_cause: str | None = None
+                try:
+                    err_body = e.response.json()
+                    if isinstance(err_body, dict) and isinstance(err_body.get("cause"), str):
+                        err_cause = err_body["cause"].strip()
+                except ValueError:
+                    pass
+                if status == 401:
+                    raise TokenExpiredError()
+                elif status == 403:
+                    if err_cause == "SECTION_DOES_NOT_EXIST" and "/admin/sections/" in endpoint:
+                        self.state["conflict_detected"] = True
+                        raise DeterministicHttpError("Konflikt v CMS (SECTION_DOES_NOT_EXIST): Cílová sekce v draftu neexistuje nebo byla odstraněna.")
+                    raise DeterministicHttpError("Chyba oprávnění: Nemáte přístup k této akci.")
+                elif status == 404 and "/admin/sections/" in endpoint:
+                    if err_cause == "SECTION_IMMUTABLE":
+                        raise DeterministicHttpError("Sekci nelze upravit (SECTION_IMMUTABLE): Obsah této sekce se v CMS generuje automaticky.")
+                    self.state["conflict_detected"] = True
+                    raise DeterministicHttpError("Konflikt v CMS (404): Cílová sekce byla v průběhu přenosu z draftu odstraněna.")
+                elif status in (409, 412):
+                    self.state["conflict_detected"] = True
+                    raise DeterministicHttpError(f"Konflikt souběžné úpravy v CMS ({status}): {e.response.text}")
+                elif status == 429:
+                    if retry and attempt < max_retries - 1:
+                        try:
+                            retry_time = int(e.response.headers.get("Retry-After", 5))
+                        except (ValueError, TypeError):
+                            retry_time = 5
+                        retry_time = min(max(retry_time, 1), 30)
+                        last_error = e
+                        time.sleep(retry_time)
+                        continue
+                    else:
+                        raise DeterministicHttpError("Chyba API (429): Server je přetížen, zkuste to prosím později.")
+                elif status >= 500:
+                    last_error = e
+                else:
+                    raise DeterministicHttpError(f"Chyba API ({status}): {e.response.text}")
+            except (RequestException, ValueError) as e:
+                last_error = e
+                    
+            if retry and attempt < max_retries - 1:
+                time.sleep(2)
+            
+        raise UncertainRequestError(f"Chyba komunikace s API: {max_retries} pokusů selhalo. Poslední chyba: {last_error}")

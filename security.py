@@ -73,7 +73,7 @@ def decrypt_data(encrypted_bytes: bytes) -> dict:
 def save_credentials(api_url: str, token: str):
     try:
         APP_DIR.mkdir(parents=True, exist_ok=True)
-    except Exception as e:
+    except Exception:
         return False
     
     data_dict = {"format_version": 1, "api_url": api_url, "token": token}
@@ -86,7 +86,7 @@ def save_credentials(api_url: str, token: str):
             f.write(encrypted_bytes)
         temp_file.replace(AUTH_FILE)
         return True
-    except Exception as e:
+    except Exception:
         if temp_file:
             try:
                 temp_file.unlink(missing_ok=True)
@@ -106,5 +106,5 @@ def load_credentials() -> dict:
             return data
         else:
             return {}
-    except Exception as e:
+    except Exception:
         return {}
