@@ -2,6 +2,7 @@ import json
 import time
 import copy
 import uuid
+import threading
 import requests
 import security
 from pathlib import Path
@@ -11,14 +12,19 @@ from PySide6.QtCore import QThread, Signal
 from recovery_store import clean_persisted_state, save_recovery_file_atomic, is_same_recovery_owner, is_valid_recovery_data, has_nested_recovery_backup, select_confirmed_backup
 from api_exceptions import TokenExpiredError, UncertainRequestError, DeterministicHttpError, _PutAlreadyApplied
 
+class TransferCancelledError(Exception):
+    pass
+
 class ApiHttpWorker(QThread):
     success = Signal(str)
     error = Signal(str, dict)
     token_expired = Signal(dict)
     status_info = Signal(str)
     state_persisted = Signal(dict)
+    homepage_selection_needed = Signal(list)
+    cancelled = Signal()
     
-    def __init__(self, api_url, token, homepage, payload, recovery_state = None, recovery_file: Path | str | None = None, replaceable_owner: dict[str, Any] | None = None):
+    def __init__(self, api_url, token, homepage, payload, recovery_state = None, recovery_file: Path | str | None = None, replaceable_owner: dict[str, Any] | None = None, preferred_source_id: int | None = None, allow_homepage_prompt: bool = False):
         super().__init__()
         self.api_url = api_url.strip().rstrip("/")
         self.token = token
@@ -27,14 +33,15 @@ class ApiHttpWorker(QThread):
         self.is_recovery = recovery_state is not None
         self.recovery_input = copy.deepcopy(recovery_state)
         self.replaceable_owner = copy.deepcopy(replaceable_owner) if (recovery_state is None and isinstance(replaceable_owner, dict)) else None
+        self.preferred_source_id: int | None = preferred_source_id if (type(preferred_source_id) is int and preferred_source_id > 0) else None
+        self.allow_homepage_prompt: bool = bool(allow_homepage_prompt)
+        self._hp_select_event = threading.Event()
+        self._hp_selected_id: int | None = None
         self._backup_recovery: dict[str, Any] | None = None
         self._replacement_block_reason: str | None = None
         if self.replaceable_owner is not None:
             if has_nested_recovery_backup(self.replaceable_owner):
-                self._replacement_block_reason = (
-                    "Nelze zahájit další nový přenos, dokud není vyřešen předchozí neověřený pokus se zálohou rozpracovaného přenosu. "
-                    "Nejprve zkontrolujte stav v CMS a zvolte 'Dokončit přenos' nebo 'Vrátit původní přenos'."
-                )
+                self._replacement_block_reason = ("Nelze zahájit další nový přenos, dokud není vyřešen předchozí neověřený pokus se zálohou rozpracovaného přenosu. Nejprve zkontrolujte stav v CMS a zvolte 'Dokončit přenos' nebo 'Vrátit původní přenos'.")
             elif is_valid_recovery_data(self.replaceable_owner):
                 self._backup_recovery = select_confirmed_backup(self.replaceable_owner)
         self.recovery_file = Path(recovery_file) if recovery_file is not None else (security.APP_DIR / "recovery_state.json")
@@ -50,6 +57,10 @@ class ApiHttpWorker(QThread):
             self.state = {"operation_id": self._operation_id, "source_id": None, "draft_id": None, "post_in_flight": False, "in_flight_section": None, "completed_sections": [], "section_map": None, "section_snapshots": {}, "completed_snapshots": {}, "api_url": self.api_url, "homepage": self.homepage, "payload": self.payload,}
         else:
             self.state = {"preserve_recovery": True}
+            
+    def provide_selected_homepage(self, source_id: int | None) -> None:
+        self._hp_selected_id = source_id if (type(source_id) is int and source_id > 0) else None
+        self._hp_select_event.set()
     
     def _check_recovery_file_ownership(self, allow_replaceable: bool = False) -> bool:
         if not self.recovery_file.exists():

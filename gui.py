@@ -1,4 +1,4 @@
-from PySide6.QtWidgets import QMainWindow, QMessageBox, QFileDialog, QHeaderView, QApplication, QCheckBox, QDialog, QVBoxLayout, QFormLayout, QPushButton, QLineEdit, QProgressDialog, QLabel
+from PySide6.QtWidgets import QMainWindow, QMessageBox, QFileDialog, QHeaderView, QApplication, QCheckBox, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QPushButton, QLineEdit, QProgressDialog, QLabel, QListWidget, QListWidgetItem
 from PySide6.QtCore import Qt, QSize, QItemSelectionModel, QThread, QTimer, QEvent, QItemSelection, QPoint, QObject
 from PySide6.QtGui import QShortcut, QKeySequence, QIcon
 import os
@@ -182,6 +182,105 @@ class CMSDialog(QDialog):
         
     def get_data(self):
         return self.api_url.text().strip().rstrip("/"), self.input_token.text().strip()
+    
+def _format_iso_short(raw_ts: str | None) -> str:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return ""
+    try:
+        dt_val = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        return dt_val.strftime("%d.%m.%Y %H:%M")
+    except ValueError:
+        return ""
+    
+class HomepageSelectDialog(QDialog):
+    def __init__(self, parent = None, region: str = "cz", options: list[dict] | None = None):
+        super().__init__(parent)
+        self._selected_id: int | None = None
+        self.setWindowTitle(f"Výběr zdrojové homepage ({region.upper()})")
+        self.setMinimumWidth(540)
+        raw_opts = list(options) if isinstance(options, list) else []
+
+        layout = QVBoxLayout(self)
+        lbl_intro = QLabel(
+            f"V CMS bylo pro zemi {region.upper()} nalezeno více homepages ({len(raw_opts)}).\n"
+            f"Vyberte publikovanou homepage, ze které se má vytvořit nový draft:"
+        )
+        lbl_intro.setWordWrap(True)
+        layout.addWidget(lbl_intro)
+
+        self.list_widget = QListWidget(self)
+        self.list_widget.setMinimumHeight(180)
+        pub_free = [o for o in raw_opts if o.get("selectable") and o.get("draft_id") is None]
+        pub_busy = [o for o in raw_opts if o.get("selectable") and o.get("draft_id") is not None]
+        unpub = [o for o in raw_opts if not o.get("selectable")]
+        pub_free.sort(key=lambda o: (str(o.get("date_published_from") or ""), int(o.get("id") or 0)), reverse=True)
+        pub_busy.sort(key=lambda o: (str(o.get("date_published_from") or ""), int(o.get("id") or 0)), reverse=True)
+        sorted_opts = pub_free + pub_busy + unpub # U publikovaných řadíme od nejnověji publikované shora
+
+        first_selectable_row: int | None = None
+        for idx, opt in enumerate(sorted_opts):
+            hp_id = opt.get("id")
+            hp_name = str(opt.get("name") or f"Homepage {hp_id}")
+            pub_short = _format_iso_short(opt.get("date_published_from"))
+            pub_part = f" ({pub_short})" if pub_short else ""
+            drf_id = opt.get("draft_id")
+
+            if opt.get("selectable"):
+                draft_part = f"má aktivní draft ID {drf_id}" if drf_id is not None else "volný slot pro draft"
+                label = f"{hp_name}  (ID: {hp_id})  —  publikovaná{pub_part}, {draft_part}"
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, hp_id)
+                if first_selectable_row is None:
+                    first_selectable_row = idx
+            else:
+                draft_part = f", má draft ID {drf_id}" if drf_id is not None else ""
+                label = f"{hp_name}  (ID: {hp_id})  —  nepublikovaná{draft_part}  [nelze použít]"
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, None)
+                item.setFlags(Qt.ItemFlag.NoItemFlags)
+
+            self.list_widget.addItem(item)
+
+        layout.addWidget(self.list_widget)
+
+        btn_row = QHBoxLayout()
+        self.btn_confirm = QPushButton("Použít vybranou homepage", self)
+        self.btn_cancel = QPushButton("Zrušit", self)
+        self.btn_confirm.setDefault(True)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.btn_confirm)
+        btn_row.addWidget(self.btn_cancel)
+        layout.addLayout(btn_row)
+
+        self.list_widget.currentItemChanged.connect(self._update_confirm_enabled)
+        self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self.btn_confirm.clicked.connect(self._confirm_selection)
+        self.btn_cancel.clicked.connect(self.reject)
+
+        if first_selectable_row is not None:
+            self.list_widget.setCurrentRow(first_selectable_row)
+        self._update_confirm_enabled()
+
+    def _update_confirm_enabled(self) -> None:
+        cur = self.list_widget.currentItem()
+        val = cur.data(Qt.ItemDataRole.UserRole) if cur is not None else None
+        self.btn_confirm.setEnabled(type(val) is int and val > 0)
+
+    def _on_item_double_clicked(self, item: QListWidgetItem) -> None:
+        val = item.data(Qt.ItemDataRole.UserRole)
+        if type(val) is int and val > 0:
+            self._selected_id = val
+            self.accept()
+
+    def _confirm_selection(self) -> None:
+        cur = self.list_widget.currentItem()
+        val = cur.data(Qt.ItemDataRole.UserRole) if cur is not None else None
+        if type(val) is int and val > 0:
+            self._selected_id = val
+            self.accept()
+
+    def selected_homepage_id(self) -> int | None:
+        return self._selected_id
         
 class MainWindow(QMainWindow):
     STYLE_COLLAPSED = """
@@ -1136,16 +1235,57 @@ class MainWindow(QMainWindow):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         from api_transfer import ApiTransferWorker
         replaceable_owner = (copy.deepcopy(self.recovery_state) if (replace_previous_recovery and not resume and self._has_active_recovery() and isinstance(self.recovery_state, dict)) else None)
-        self.worker = ApiTransferWorker( self.current_api_url, self.current_token, region, payload, active_recovery, recovery_file=self.recovery_file, replaceable_owner=replaceable_owner)
+        self.worker = ApiTransferWorker(
+            self.current_api_url,
+            self.current_token,
+            region,
+            payload,
+            active_recovery,
+            recovery_file=self.recovery_file,
+            replaceable_owner=replaceable_owner,
+            allow_homepage_prompt=True,
+        )
         self._active_upload_owner = extract_recovery_owner(active_recovery if active_recovery else self.worker.state)
         self.worker.status_info.connect(self._on_worker_status)
         self.worker.state_persisted.connect(self._on_worker_state_persisted)
+        self.worker.homepage_selection_needed.connect(self._on_homepage_selection_needed)
+        self.worker.cancelled.connect(self._on_worker_cancelled)
         self.worker.success.connect(self._on_api_success)
         self.worker.error.connect(self._on_worker_error)
         self.worker.token_expired.connect(self._on_token_expired)
         self.worker.finished.connect(self._cleanup_worker)
         self.worker.finished.connect(self.worker.deleteLater)
         self.worker.start()
+
+    def _on_homepage_selection_needed(self, options: list) -> None:
+        target_worker = self.sender()
+        provide_fn = getattr(target_worker, "provide_selected_homepage", None)
+        if target_worker is None or target_worker != self.worker or not callable(provide_fn):
+            if callable(provide_fn):
+                provide_fn(None)
+            return
+        selected_id: int | None = None
+        QApplication.restoreOverrideCursor()
+        dialog = HomepageSelectDialog(
+            self,
+            region=str(getattr(target_worker, "homepage", self.current_region)),
+            options=options,
+        )
+        try:
+            if dialog.exec():
+                selected_id = dialog.selected_homepage_id()
+        finally:
+            dialog.deleteLater()
+            if self.is_busy:
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            provide_fn(selected_id)
+
+    def _on_worker_cancelled(self) -> None:
+        self._active_upload_owner = None
+        self.current_token = None
+        QApplication.restoreOverrideCursor()
+        self.set_ui_busy(False)
+        self.statusBar().showMessage("Odeslání do CMS bylo zrušeno.", 5000)
 
     def _check_startup_recovery(self):
         if self._quarantined_recovery_info is not None:

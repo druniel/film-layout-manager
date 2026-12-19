@@ -32,18 +32,14 @@ class ApiValidationWorker(ApiHttpWorker):
                 return False
         return True
     
-    def _is_unpublished_draft(self, hp_obj: Any, require_explicit: bool = True) -> bool:
+    def _is_unpublished_draft(self, hp_obj: Any, require_explicit: bool = False) -> bool:
         if not isinstance(hp_obj, dict) or hp_obj.get("date_published_to") is not None:
             return False
-        if require_explicit:
-            return ("date_published_from" in hp_obj and hp_obj["date_published_from"] is None)
         return ("date_published_from" not in hp_obj or hp_obj["date_published_from"] is None)
     
     def _describe_publication_state(self, hp_obj: Any) -> str:
         if not isinstance(hp_obj, dict):
             return "invalid"
-        if "date_published_from" not in hp_obj:
-            return "missing"
         pub_from = hp_obj.get("date_published_from")
         pub_to = hp_obj.get("date_published_to")
         if pub_from is None and pub_to is None:
@@ -253,6 +249,23 @@ class ApiValidationWorker(ApiHttpWorker):
             modified_ids.add(self.state["in_flight_section"])
         expected_draft_hp_id = draft_detail.get("id", self.state.get("draft_id"))
 
+        t_positions: list[int] = [
+            s["position"]
+            for s in self._template_sections_raw
+            if isinstance(s, dict) and type(s.get("position")) is int
+        ]
+        d_positions: list[int] = [
+            s["position"]
+            for s in draft_sections
+            if isinstance(s, dict) and type(s.get("position")) is int
+        ]
+        allow_normalized_pos = (
+            len(t_positions) == len(draft_sections)
+            and len(d_positions) == len(draft_sections)
+            and t_positions == sorted(set(t_positions))
+            and d_positions == list(range(len(draft_sections)))
+        )
+
         for idx, (t_sec, d_sec) in enumerate(zip(self._template_sections_raw, draft_sections), start=1):
             if not isinstance(t_sec, dict) or not isinstance(d_sec, dict):
                 raise Exception("Kritická chyba integrity: Neplatný záznam sekce při kontrole klonu.")
@@ -265,7 +278,7 @@ class ApiValidationWorker(ApiHttpWorker):
                     f"Konflikt nebo neúplný klon v CMS: Pořadí nebo název sekce na pozici {idx} "
                     f"neodpovídá předloze ({t_sec.get('name')!r} vs. {d_sec.get('name')!r})."
                 )
-            if ("position" in t_sec or "position" in d_sec) and t_sec.get("position") != d_sec.get("position"):
+            if not allow_normalized_pos and ("position" in t_sec or "position" in d_sec) and t_sec.get("position") != d_sec.get("position"):
                 self.state["conflict_detected"] = True
                 raise Exception(
                     f"Konflikt nebo neúplný klon v CMS: Pozice sekce '{t_sec.get('name') or idx}' "
@@ -745,26 +758,31 @@ class ApiValidationWorker(ApiHttpWorker):
         progress_note = f" (před zastavením bylo zapsáno {done_cnt} z {len(self.payload)} sekcí)" if done_cnt > 0 else ""
 
         hp_list = self._make_request("GET", f"/admin/homepages?country={country_id}", retry=retry)
-        if not (isinstance(hp_list, list) and len(hp_list) == 1 and isinstance(hp_list[0], dict)):
+        if not (isinstance(hp_list, list) and bool(hp_list) and all(isinstance(s, dict) for s in hp_list)):
             raise Exception(f"Chyba vazby: Nepodařilo se jednoznačně ověřit aktivní slot homepage{progress_note}.")
 
-        hp_slot = hp_list[0]
-        if "current" not in hp_slot or "draft" not in hp_slot:
-            raise Exception(f"Chyba vazby: Odpověď serveru neobsahuje úplnou informaci o slotech 'current' a 'draft'{progress_note}.")
+        seen_cur_ids: set[int] = set()
+        for s in hp_list:
+            if "current" not in s or ("draft" in s and s["draft"] is not None and not isinstance(s["draft"], dict)):
+                raise Exception(f"Chyba vazby: Odpověď serveru neobsahuje úplnou informaci o slotech 'current' a 'draft'{progress_note}.")
+            c_item = s["current"]
+            c_id = c_item.get("id") if isinstance(c_item, dict) else None
+            if not isinstance(c_item, dict) or not (type(c_id) is int and c_id > 0) or c_id in seen_cur_ids:
+                raise Exception(f"Chyba vazby: Nepodařilo se jednoznačně ověřit aktivní produkční homepage{progress_note}.")
+            seen_cur_ids.add(c_id)
 
-        cur_obj = hp_slot["current"]
-        drf_obj = hp_slot["draft"]
-
-        if not isinstance(cur_obj, dict) or not (type(cur_obj.get("id")) is int and cur_obj["id"] > 0):
-            raise Exception(f"Chyba vazby: Nepodařilo se jednoznačně ověřit aktivní produkční homepage{progress_note}.")
-
-        if cur_obj.get("id") == expected_draft_id:
+        if expected_draft_id is not None and any(s["current"].get("id") == expected_draft_id for s in hp_list):
             self._invalidate_draft_state()
             raise Exception(f"Kritická chyba: Cílový draft (ID {expected_draft_id}) byl během přenosu publikován do živého vysílání{progress_note}!")
 
-        if cur_obj.get("id") != expected_source_id:
+        matched_slots = [s for s in hp_list if s["current"].get("id") == expected_source_id]
+        if len(matched_slots) != 1:
             self._invalidate_draft_state()
             raise Exception(f"Chyba vazby: Během přenosu se změnila aktuální produkční verze homepage{progress_note}.")
+
+        hp_slot = matched_slots[0]
+        cur_obj = hp_slot["current"]
+        drf_obj = hp_slot.get("draft")
 
         if ("country" in cur_obj and cur_obj.get("country") != country_id) or (
             "date_published_from" in cur_obj and not self._is_currently_published(cur_obj)
