@@ -46,7 +46,7 @@ def _build_flow_graph(films: list[dt.Film], category_rules: list[dt.CategoryRule
                     case "Plná velikost 1" | "Plná velikost 2" | "Plná velikost 3": edge_weight = -90
                     case "Náš výběr": edge_weight = -80
                     case "Originální produkce": edge_weight = -70
-                    case "Pro děti": edge_weight = -60
+                    case "Pro děti" | "Komedie": edge_weight = -60
                     case "Obsah zdarma": edge_weight = -50
                     case "Seriály": edge_weight = -40
                     case "Rodinné filmy" | "Misijní filmy" | "Poutnické filmy": edge_weight = -30

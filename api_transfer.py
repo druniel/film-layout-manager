@@ -111,7 +111,7 @@ class ApiTransferWorker(ApiValidationWorker):
 
     def _create_draft_post(self, country_id: int, draft_payload: dict[str, Any]) -> dict[str, Any]:
         try:
-            post_draft_data = self._make_request("POST", "/admin/homepages", retry = False, json = draft_payload)
+            post_draft_data = self._make_request("POST", "/admin/homepages", retry = False, timeout = (3, 8), json = draft_payload)
             if not (isinstance(post_draft_data, dict) and type(post_draft_data.get("id")) is int and post_draft_data["id"] > 0):
                 raise UncertainRequestError("Při odesílání požadavku na vytvoření draftu server vrátil neplatnou odpověď.")
             return post_draft_data
@@ -122,6 +122,8 @@ class ApiTransferWorker(ApiValidationWorker):
             raise
         except UncertainRequestError as e:
             self.state["post_uncertain"] = True
+            if self._network_unreachable or not self._is_server_tcp_reachable(timeout_sec=2.0):
+                raise Exception(f"Při vytváření draftu došlo k chybě spojení. Nelze ověřit stav draftu. Detail: {str(e)}")
             try:
                 check_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
             except TokenExpiredError:
@@ -693,16 +695,22 @@ class ApiTransferWorker(ApiValidationWorker):
             }
 
         retry_started = False
+        retry_check_uncertain = False
 
         def _on_put_retry(cn=cat_name, sid=section_id, es=expected_snap):
-            nonlocal retry_started
+            nonlocal retry_started, retry_check_uncertain
             retry_started = True
-            self._verify_before_put_retry(country_id, cn, sid, es, template_by_cat.get(cn))
+            retry_check_uncertain = False
+            try:
+                self._verify_before_put_retry(country_id, cn, sid, es, template_by_cat.get(cn))
+            except UncertainRequestError:
+                retry_check_uncertain = True
+                raise
 
         try:
             self._make_request("PUT", f"/admin/sections/{section_id}", before_retry=_on_put_retry, **req_kwargs)
         except UncertainRequestError:
-            if not self._reconcile_uncertain_put(country_id, cat_name, section_id, expected_snap, t_sec):
+            if self._network_unreachable or retry_check_uncertain or not self._reconcile_uncertain_put(country_id, cat_name, section_id, expected_snap, t_sec):
                 raise
         except TokenExpiredError:
             if not retry_started:

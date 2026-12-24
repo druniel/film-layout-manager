@@ -2,12 +2,16 @@ import json
 import time
 import copy
 import uuid
+import socket
 import threading
 import requests
 import security
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+from requests.adapters import HTTPAdapter
 from requests.exceptions import HTTPError, RequestException
+from requests.utils import get_environ_proxies
 from PySide6.QtCore import QThread, Signal
 from recovery_store import clean_persisted_state, save_recovery_file_atomic, is_same_recovery_owner, is_valid_recovery_data, has_nested_recovery_backup, select_confirmed_backup
 from api_exceptions import TokenExpiredError, UncertainRequestError, DeterministicHttpError, _PutAlreadyApplied
@@ -47,6 +51,7 @@ class ApiHttpWorker(QThread):
         self.recovery_file = Path(recovery_file) if recovery_file is not None else (security.APP_DIR / "recovery_state.json")
         self._last_etag: str | None = None
         self._session: requests.Session | None = None
+        self._network_unreachable: bool = False
         self._template_section_ids: set[int] = set()
         self._template_sections_raw: list[dict[str, Any]] = []
         self._template_details_by_cat: dict[str, dict[str, Any]] = {}
@@ -169,6 +174,49 @@ class ApiHttpWorker(QThread):
         self.state.pop("conflict_detected", None)
         self.state["draft_invalidated"] = True
         
+    def _is_server_tcp_reachable(self, timeout_sec: float = 2.0) -> bool:
+        if self._session is None or type(self._session) is not requests.Session:
+            return True
+        if getattr(self._session.request, "__func__", None) is not requests.Session.request:
+            return True
+        adapter = self._session.get_adapter(self.api_url)
+        if type(adapter) is not HTTPAdapter or getattr(adapter.send, "__func__", None) is not HTTPAdapter.send:
+            return True
+        if get_environ_proxies(self.api_url):
+            return True
+        parsed = urlparse(self.api_url)
+        host = parsed.hostname
+        if not host:
+            return True
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        result_ok = False
+        done_evt = threading.Event()
+
+        def _probe() -> None:
+            nonlocal result_ok
+            try:
+                infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+                for af, socktype, proto, _canon, sa in infos[:2]:
+                    sock = socket.socket(af, socktype, proto)
+                    try:
+                        sock.settimeout(timeout_sec)
+                        sock.connect(sa)
+                        result_ok = True
+                        return
+                    except OSError:
+                        pass
+                    finally:
+                        sock.close()
+            except OSError:
+                pass
+            finally:
+                done_evt.set()
+
+        probe_thread = threading.Thread(target=_probe, daemon=True)
+        probe_thread.start()
+        done_evt.wait(timeout=timeout_sec)
+        return result_ok
+
     def _make_request(self, method: str, endpoint: str, retry: bool = True, before_retry = None, **kwargs):
         url = f"{self.api_url}{endpoint}"
             
@@ -177,8 +225,11 @@ class ApiHttpWorker(QThread):
                 
         max_retries = 3 if retry else 1
         last_error = None
+        req_timeout = kwargs.pop("timeout", (2.5, 5))
+        self._network_unreachable = False
             
         for attempt in range(max_retries):
+            transport_failed = False
             if attempt > 0 and callable(before_retry):
                 try:
                     before_retry()
@@ -186,7 +237,7 @@ class ApiHttpWorker(QThread):
                     return {}
             try:
                 requester = self._session if self._session is not None else requests
-                response = requester.request(method, url, timeout = 10, **kwargs)
+                response = requester.request(method, url, timeout = req_timeout, **kwargs)
                 response.raise_for_status()
                 self._last_etag = response.headers.get("ETag")
                 return response.json()
@@ -232,10 +283,18 @@ class ApiHttpWorker(QThread):
                     last_error = e
                 else:
                     raise DeterministicHttpError(f"Chyba API ({status}): {e.response.text}")
-            except (RequestException, ValueError) as e:
+            except RequestException as e:
+                last_error = e
+                transport_failed = True
+            except ValueError as e:
                 last_error = e
                     
             if retry and attempt < max_retries - 1:
-                time.sleep(2)
+                time.sleep(1)
+                if transport_failed and not self._is_server_tcp_reachable(timeout_sec=2.0):
+                    self._network_unreachable = True
+                    break
             
+        if self._network_unreachable:
+            raise UncertainRequestError(f"Chyba komunikace s API (server je nedostupný): {last_error}")
         raise UncertainRequestError(f"Chyba komunikace s API: {max_retries} pokusů selhalo. Poslední chyba: {last_error}")
