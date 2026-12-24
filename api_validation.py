@@ -1,7 +1,7 @@
 import copy
 from typing import Any
 from datetime import datetime, timezone
-from api_exceptions import SECTION_META_KEYS, AUTOMATIC_SECTION_TYPES, VALID_OPENAPI_LANGUAGES
+from api_exceptions import SECTION_META_KEYS, AUTOMATIC_SECTION_TYPES, VALID_OPENAPI_LANGUAGES, TokenExpiredError, DeterministicHttpError
 from api_http import ApiHttpWorker
 
 class ApiValidationWorker(ApiHttpWorker):
@@ -35,11 +35,15 @@ class ApiValidationWorker(ApiHttpWorker):
     def _is_unpublished_draft(self, hp_obj: Any, require_explicit: bool = False) -> bool:
         if not isinstance(hp_obj, dict) or hp_obj.get("date_published_to") is not None:
             return False
+        if require_explicit:
+            return ("date_published_from" in hp_obj and hp_obj["date_published_from"] is None)
         return ("date_published_from" not in hp_obj or hp_obj["date_published_from"] is None)
     
-    def _describe_publication_state(self, hp_obj: Any) -> str:
+    def _describe_publication_state(self, hp_obj: Any, require_explicit: bool = False) -> str:
         if not isinstance(hp_obj, dict):
             return "invalid"
+        if require_explicit and "date_published_from" not in hp_obj:
+            return "missing"
         pub_from = hp_obj.get("date_published_from")
         pub_to = hp_obj.get("date_published_to")
         if pub_from is None and pub_to is None:
@@ -56,8 +60,8 @@ class ApiValidationWorker(ApiHttpWorker):
             return "published"
         return "expired_or_invalid"
 
-    def _raise_unexpected_draft_pub_state(self, hp_obj: Any, prefix: str, suffix: str = "") -> None:
-        pub_state = self._describe_publication_state(hp_obj)
+    def _raise_unexpected_draft_pub_state(self, hp_obj: Any, prefix: str, suffix: str = "", require_explicit: bool = False) -> None:
+        pub_state = self._describe_publication_state(hp_obj, require_explicit=require_explicit)
         if pub_state == "missing":
             raise Exception(f"{prefix} neobsahuje povinný průkaz stavu publikace ('date_published_from': null){suffix}.")
         if pub_state == "scheduled":
@@ -751,6 +755,71 @@ class ApiValidationWorker(ApiHttpWorker):
                     f"Konflikt v CMS: Obsah již uložené sekce '{done_name}' (ID {done_id}) byl v průběhu přenosu změněn{progress_note}."
                 )
 
+    def _confirm_missing_draft_terminal(
+        self,
+        country_id: int,
+        expected_source_id: int | None,
+        expected_draft_id: int | None,
+        retry: bool = True,
+    ) -> str:
+        if not (type(expected_draft_id) is int and expected_draft_id > 0):
+            return "unconfirmed"
+        detail_not_found = False
+        detail_pub_terminal = False
+        try:
+            detail_obj = self._make_request("GET", f"/admin/homepages/{expected_draft_id}", retry=retry)
+            if isinstance(detail_obj, dict) and detail_obj.get("id") == expected_draft_id:
+                if self._describe_publication_state(detail_obj) in ("published", "scheduled"):
+                    detail_pub_terminal = True
+                else:
+                    return "still_exists"
+            else:
+                return "unconfirmed"
+        except TokenExpiredError:
+            raise
+        except DeterministicHttpError as det_err:
+            if getattr(det_err, "status_code", None) == 404:
+                detail_not_found = True
+            else:
+                return "unconfirmed"
+        except Exception:
+            return "unconfirmed"
+
+        try:
+            recheck_list = self._make_request("GET", f"/admin/homepages?country={country_id}", retry=retry)
+        except TokenExpiredError:
+            raise
+        except Exception:
+            return "unconfirmed"
+
+        if not (isinstance(recheck_list, list) and bool(recheck_list) and all(isinstance(s, dict) for s in recheck_list)):
+            return "unconfirmed"
+        seen_ids: set[int] = set()
+        for s in recheck_list:
+            if "current" not in s or ("draft" in s and s["draft"] is not None and not isinstance(s["draft"], dict)):
+                return "unconfirmed"
+            c_item = s["current"]
+            c_id = c_item.get("id") if isinstance(c_item, dict) else None
+            if not isinstance(c_item, dict) or not (type(c_id) is int and c_id > 0) or c_id in seen_ids:
+                return "unconfirmed"
+            seen_ids.add(c_id)
+
+        if any(s["current"].get("id") == expected_draft_id for s in recheck_list):
+            return "published"
+
+        matched = [s for s in recheck_list if s["current"].get("id") == expected_source_id]
+        if len(matched) != 1:
+            return "published" if detail_pub_terminal else "unconfirmed"
+
+        recheck_drf = matched[0].get("draft")
+        if detail_not_found and recheck_drf is None:
+            return "deleted"
+        if detail_pub_terminal and (recheck_drf is None or recheck_drf.get("id") != expected_draft_id):
+            return "published"
+        if isinstance(recheck_drf, dict) and recheck_drf.get("id") == expected_draft_id:
+            return "still_exists"
+        return "unconfirmed"
+
     def _verify_active_draft(self, country_id: int, expected_section_id: int | None = None, retry: bool = True) -> dict[str, Any]:
         expected_draft_id = self.state.get("draft_id")
         expected_source_id = self.state.get("source_id")
@@ -771,8 +840,14 @@ class ApiValidationWorker(ApiHttpWorker):
                 raise Exception(f"Chyba vazby: Nepodařilo se jednoznačně ověřit aktivní produkční homepage{progress_note}.")
             seen_cur_ids.add(c_id)
 
-        if expected_draft_id is not None and any(s["current"].get("id") == expected_draft_id for s in hp_list):
+        matched_draft_in_cur = next(
+            (s["current"] for s in hp_list if expected_draft_id is not None and s["current"].get("id") == expected_draft_id),
+            None,
+        )
+        if matched_draft_in_cur is not None:
             self._invalidate_draft_state()
+            if self._describe_publication_state(matched_draft_in_cur) == "scheduled":
+                self._raise_unexpected_draft_pub_state(matched_draft_in_cur, f"Kritická chyba: Cílový draft (ID {expected_draft_id})", progress_note)
             raise Exception(f"Kritická chyba: Cílový draft (ID {expected_draft_id}) byl během přenosu publikován do živého vysílání{progress_note}!")
 
         matched_slots = [s for s in hp_list if s["current"].get("id") == expected_source_id]
@@ -800,8 +875,21 @@ class ApiValidationWorker(ApiHttpWorker):
                 raise Exception(f"Chyba vazby: Detail produkční homepage již není platně publikován pro danou zemi{progress_note}.")
 
         if drf_obj is None:
-            self._invalidate_draft_state()
-            raise Exception(f"Chyba vazby: Cílový draft (ID {expected_draft_id}) již není aktivním draftem homepage{progress_note}.")
+            terminal_reason = self._confirm_missing_draft_terminal(country_id, expected_source_id, expected_draft_id, retry=retry)
+            if terminal_reason == "published":
+                self._invalidate_draft_state()
+                raise Exception(f"Kritická chyba: Cílový draft (ID {expected_draft_id}) byl během přenosu publikován nebo naplánován k publikaci{progress_note}!")
+            if terminal_reason == "deleted":
+                self._invalidate_draft_state()
+                raise Exception(f"Chyba vazby: Cílový draft (ID {expected_draft_id}) již není aktivním draftem homepage{progress_note}.")
+            if terminal_reason == "still_exists":
+                raise Exception(
+                    f"Rozpor stavu v CMS: Přehled homepages neuvádí aktivní draft, ale detail cílového draftu (ID {expected_draft_id}) "
+                    f"na serveru stále existuje{progress_note}."
+                )
+            raise Exception(
+                f"Chyba vazby: V přehledu homepages chybí cílový draft (ID {expected_draft_id}) a jeho stav se nepodařilo jednoznačně ověřit{progress_note}."
+            )
 
         if not isinstance(drf_obj, dict) or not (type(drf_obj.get("id")) is int and drf_obj["id"] > 0):
             raise Exception(f"Chyba vazby: Nepodařilo se jednoznačně ověřit aktivní draft homepage{progress_note}.")
@@ -825,10 +913,11 @@ class ApiValidationWorker(ApiHttpWorker):
             or draft_detail.get("id") == expected_source_id
             or draft_detail.get("country") != country_id
             or draft_detail.get("parent") != expected_source_id
+            or not (isinstance(draft_detail.get("name"), str) and bool(draft_detail["name"].strip()))
         ):
             raise Exception(f"Kritická chyba integrity: Detail draftu (ID {expected_draft_id}) neodpovídá očekávané identitě, zemi nebo předloze{progress_note}.")
 
-        if not self._is_unpublished_draft(draft_detail, require_explicit=True):
+        if not self._is_unpublished_draft(draft_detail, require_explicit=False):
             if self._describe_publication_state(draft_detail) in ("scheduled", "published"):
                 self._invalidate_draft_state()
             self._raise_unexpected_draft_pub_state(draft_detail, f"Kritická chyba: Cílový draft (ID {expected_draft_id})", progress_note)

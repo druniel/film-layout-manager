@@ -7,7 +7,7 @@ import json
 import subprocess
 from typing import TypedDict
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 import data_types as dt
 from ui_main import Ui_MainWindow
@@ -92,7 +92,7 @@ def _format_discard_confirmation_text(state: dict, info: _RecoverySummary) -> st
     return ( f"Opravdu chcete trvale smazat lokální záznam o přerušeném přenosu?\n\n" f"Země: {info['region_upper']} | Server: {info['api_url']} | " f"Zdrojová homepage ID: {info['source_id']} | Draft ID: {info['draft_label']}\n\n" f"V CMS mohl zůstat rozpracovaný draft.")
 
 class CMSDialog(QDialog):
-    def __init__(self, parent = None, clear_token: bool = False, region: str = "cz", payload: dict | None = None, recovery_state: dict | None = None):
+    def __init__(self, parent = None, clear_token: bool = False, region: str = "cz", payload: dict | None = None, recovery_state: dict | None = None, initial_api_url: str | None = None):
         super().__init__(parent)
         self._locked_url: str | None = None
         self.setMinimumWidth(350)
@@ -136,6 +136,17 @@ class CMSDialog(QDialog):
             self.api_url.setReadOnly(True)
 
             if self.saved_credentials and not clear_token and self.saved_credentials.get("api_url", "").strip().rstrip("/") == locked_url:
+                self.input_token.setText(self.saved_credentials.get("token", ""))
+            else:
+                self.input_token.setFocus()
+        elif isinstance(initial_api_url, str) and initial_api_url.strip():
+            prefill_url = initial_api_url.strip().rstrip("/")
+            self.api_url.setText(prefill_url)
+            if (
+                not clear_token
+                and self.saved_credentials
+                and self.saved_credentials.get("api_url", "").strip().rstrip("/") == prefill_url
+            ):
                 self.input_token.setText(self.saved_credentials.get("token", ""))
             else:
                 self.input_token.setFocus()
@@ -191,6 +202,17 @@ def _format_iso_short(raw_ts: str | None) -> str:
         return dt_val.strftime("%d.%m.%Y %H:%M")
     except ValueError:
         return ""
+
+def _parse_iso_sort_ts(raw_ts: str | None) -> float:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return float("-inf")
+    try:
+        dt_val = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        if dt_val.tzinfo is None:
+            dt_val = dt_val.replace(tzinfo=timezone.utc)
+        return dt_val.timestamp()
+    except ValueError:
+        return float("-inf")
     
 class HomepageSelectDialog(QDialog):
     def __init__(self, parent = None, region: str = "cz", options: list[dict] | None = None):
@@ -213,8 +235,8 @@ class HomepageSelectDialog(QDialog):
         pub_free = [o for o in raw_opts if o.get("selectable") and o.get("draft_id") is None]
         pub_busy = [o for o in raw_opts if o.get("selectable") and o.get("draft_id") is not None]
         unpub = [o for o in raw_opts if not o.get("selectable")]
-        pub_free.sort(key=lambda o: (str(o.get("date_published_from") or ""), int(o.get("id") or 0)), reverse=True)
-        pub_busy.sort(key=lambda o: (str(o.get("date_published_from") or ""), int(o.get("id") or 0)), reverse=True)
+        pub_free.sort(key=lambda o: (_parse_iso_sort_ts(o.get("date_published_from")), int(o.get("id") or 0)), reverse=True)
+        pub_busy.sort(key=lambda o: (_parse_iso_sort_ts(o.get("date_published_from")), int(o.get("id") or 0)), reverse=True)
         sorted_opts = pub_free + pub_busy + unpub # U publikovaných řadíme od nejnověji publikované shora
 
         first_selectable_row: int | None = None
@@ -234,7 +256,8 @@ class HomepageSelectDialog(QDialog):
                     first_selectable_row = idx
             else:
                 draft_part = f", má draft ID {drf_id}" if drf_id is not None else ""
-                label = f"{hp_name}  (ID: {hp_id})  —  nepublikovaná{draft_part}  [nelze použít]"
+                state_txt = f"naplánovaná{pub_part}" if (opt.get("pub_state") == "scheduled" and pub_part) else "nepublikovaná"
+                label = f"{hp_name}  (ID: {hp_id})  —  {state_txt}{draft_part}  [nelze použít]"
                 item = QListWidgetItem(label)
                 item.setData(Qt.ItemDataRole.UserRole, None)
                 item.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -337,6 +360,7 @@ class MainWindow(QMainWindow):
         self._token_expired_pending = False
         self._expired_upload_context = None
         self._expired_replace_recovery = False
+        self._expired_api_url: str | None = None
         self._pending_resume_prompt: tuple[str, dict] | None = None
         self._active_upload_owner: dict | None = None
         self._quarantined_recovery_info: tuple[Path, dict | None, str, str | None] | None = None
@@ -834,15 +858,29 @@ class MainWindow(QMainWindow):
                 if self._token_expired_pending:
                     context = self._expired_upload_context
                     replace_prev = self._expired_replace_recovery
+                    retry_url = self._expired_api_url
                     self._expired_upload_context = None
                     self._expired_replace_recovery = False
+                    self._expired_api_url = None
                     self._token_expired_pending = False
                     if isinstance(context, dict) and context.get("restore_failed"):
                         QMessageBox.warning(self, "Token vypršel – obnova zálohy selhala", "Access token vypršel (nový draft nebyl v CMS vytvořen), ale původní záznam obnovy se nepodařilo automaticky zapsat zpět na disk.\n\n" "Na disku i v aplikaci zůstal poslední uložený stav se zálohou. Po vyřešení problému s diskem klikněte na 'Odeslat do CMS' a zvolte 'Vrátit původní přenos'.")
                     else:
                         QMessageBox.warning(self, "Token vypršel", "Access token vypršel, zadejte nový.")
                         if context:
-                            self._start_cms_upload(context.get("homepage"), context.get("payload"), clear_token=True, resume=bool(context.get("draft_id") or context.get("post_in_flight")), replace_previous_recovery=replace_prev)
+                            ctx_url = (
+                                context["api_url"].strip().rstrip("/")
+                                if isinstance(context, dict) and isinstance(context.get("api_url"), str) and context["api_url"].strip()
+                                else retry_url
+                            )
+                            self._start_cms_upload(
+                                context.get("homepage") or self.current_region,
+                                context.get("payload"),
+                                clear_token=True,
+                                resume=bool(context.get("draft_id") or context.get("post_in_flight")),
+                                replace_previous_recovery=replace_prev,
+                                initial_api_url=ctx_url,
+                            )
                 elif self._pending_resume_prompt is not None:
                     prompt_msg, prompt_owner = self._pending_resume_prompt
                     self._pending_resume_prompt = None
@@ -919,14 +957,21 @@ class MainWindow(QMainWindow):
     def _on_token_expired(self, state):
         self.statusBar().clearMessage()
         self.current_token = None
-        if self.current_api_url:
+        raw_attempted_url = (
+            state["api_url"]
+            if isinstance(state, dict) and isinstance(state.get("api_url"), str) and state["api_url"].strip()
+            else (getattr(self.worker, "api_url", None) or self.current_api_url)
+        )
+        attempted_url = raw_attempted_url.strip().rstrip("/") if isinstance(raw_attempted_url, str) and raw_attempted_url.strip() else None
+        if attempted_url:
             saved = load_credentials()
-            if saved and saved.get("api_url", "").strip().rstrip("/") == self.current_api_url:
-                save_credentials(self.current_api_url, "")
+            if saved and saved.get("api_url", "").strip().rstrip("/") == attempted_url:
+                save_credentials(attempted_url, "")
         if isinstance(state, dict) and (state.get("draft_id") or state.get("post_in_flight")):
             self._save_recovery_state(state)
         self._token_expired_pending = True
         self._expired_upload_context = state
+        self._expired_api_url = attempted_url
         self._expired_replace_recovery = bool(getattr(self.worker, "replaceable_owner", None)) and not bool( isinstance(state, dict) and (state.get("draft_id") or state.get("post_in_flight")))
             
     def _apply_menu_state(self): # překreslovaní menu podle toho, jestli je roztažené nebo ne
@@ -1210,7 +1255,7 @@ class MainWindow(QMainWindow):
         if self.sender() == self.download_worker:
             self.download_worker = None
 
-    def _start_cms_upload(self, region, payload, clear_token: bool = False, resume: bool = False, replace_previous_recovery: bool = False):
+    def _start_cms_upload(self, region, payload, clear_token: bool = False, resume: bool = False, replace_previous_recovery: bool = False, initial_api_url: str | None = None):
         if self.is_busy: return
         if not resume and has_nested_recovery_backup(self.recovery_state):
             QMessageBox.warning(self, "Nový přenos nelze zahájit", "Dokud existuje neověřený pokus o vytvoření draftu se zálohou předchozího přenosu, nelze zahájit další nový přenos.\n\n" "Nejprve zkontrolujte stav v CMS a zvolte 'Dokončit přenos' nebo 'Vrátit původní přenos'.")
@@ -1220,7 +1265,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Chyba", "Data pro dokončení přenosu nejsou k dispozici.")
             return
 
-        dialog = CMSDialog(self, clear_token=clear_token, region=region, payload=payload, recovery_state=active_recovery)
+        dialog = CMSDialog(self, clear_token=clear_token, region=region, payload=payload, recovery_state=active_recovery, initial_api_url=initial_api_url)
         try:
             if not dialog.exec():
                 return

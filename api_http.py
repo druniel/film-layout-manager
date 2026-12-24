@@ -174,6 +174,13 @@ class ApiHttpWorker(QThread):
         self.state.pop("conflict_detected", None)
         self.state["draft_invalidated"] = True
         
+    @staticmethod
+    def _build_deterministic_http_error(message: str, status: int, cause: str | None = None) -> DeterministicHttpError:
+        err = DeterministicHttpError(message)
+        setattr(err, "status_code", status)
+        setattr(err, "cause_code", cause)
+        return err
+        
     def _is_server_tcp_reachable(self, timeout_sec: float = 2.0) -> bool:
         if self._session is None or type(self._session) is not requests.Session:
             return True
@@ -257,16 +264,16 @@ class ApiHttpWorker(QThread):
                 elif status == 403:
                     if err_cause == "SECTION_DOES_NOT_EXIST" and "/admin/sections/" in endpoint:
                         self.state["conflict_detected"] = True
-                        raise DeterministicHttpError("Konflikt v CMS (SECTION_DOES_NOT_EXIST): Cílová sekce v draftu neexistuje nebo byla odstraněna.")
-                    raise DeterministicHttpError("Chyba oprávnění: Nemáte přístup k této akci.")
+                        raise self._build_deterministic_http_error("Konflikt v CMS (SECTION_DOES_NOT_EXIST): Cílová sekce v draftu neexistuje nebo byla odstraněna.", status, err_cause)
+                    raise self._build_deterministic_http_error("Chyba oprávnění: Nemáte přístup k této akci.", status, err_cause)
                 elif status == 404 and "/admin/sections/" in endpoint:
                     if err_cause == "SECTION_IMMUTABLE":
-                        raise DeterministicHttpError("Sekci nelze upravit (SECTION_IMMUTABLE): Obsah této sekce se v CMS generuje automaticky.")
+                        raise self._build_deterministic_http_error("Sekci nelze upravit (SECTION_IMMUTABLE): Obsah této sekce se v CMS generuje automaticky.", status, err_cause)
                     self.state["conflict_detected"] = True
-                    raise DeterministicHttpError("Konflikt v CMS (404): Cílová sekce byla v průběhu přenosu z draftu odstraněna.")
+                    raise self._build_deterministic_http_error("Konflikt v CMS (404): Cílová sekce byla v průběhu přenosu z draftu odstraněna.", status, err_cause)
                 elif status in (409, 412):
                     self.state["conflict_detected"] = True
-                    raise DeterministicHttpError(f"Konflikt souběžné úpravy v CMS ({status}): {e.response.text}")
+                    raise self._build_deterministic_http_error(f"Konflikt souběžné úpravy v CMS ({status}): {e.response.text}", status, err_cause)
                 elif status == 429:
                     if retry and attempt < max_retries - 1:
                         try:
@@ -278,11 +285,11 @@ class ApiHttpWorker(QThread):
                         time.sleep(retry_time)
                         continue
                     else:
-                        raise DeterministicHttpError("Chyba API (429): Server je přetížen, zkuste to prosím později.")
+                        raise self._build_deterministic_http_error("Chyba API (429): Server je přetížen, zkuste to prosím později.", status, err_cause)
                 elif status >= 500:
                     last_error = e
                 else:
-                    raise DeterministicHttpError(f"Chyba API ({status}): {e.response.text}")
+                    raise self._build_deterministic_http_error(f"Chyba API ({status}): {e.response.text}", status, err_cause)
             except RequestException as e:
                 last_error = e
                 transport_failed = True

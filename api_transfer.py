@@ -277,6 +277,7 @@ class ApiTransferWorker(ApiValidationWorker):
                 "id": cid,
                 "name": cname.strip(),
                 "published": bool(is_pub),
+                "pub_state": self._describe_publication_state(c_obj),
                 "date_published_from": c_obj.get("date_published_from") if isinstance(c_obj.get("date_published_from"), str) else None,
                 "updated": c_obj.get("updated") if isinstance(c_obj.get("updated"), str) else None,
                 "draft_id": drf_id if (type(drf_id) is int and drf_id > 0) else None,
@@ -305,7 +306,30 @@ class ApiTransferWorker(ApiValidationWorker):
         if chosen_id not in slots_by_id:
             raise Exception(f"Vybraná zdrojová homepage (ID {chosen_id}) není platná.")
         self.preferred_source_id = chosen_id
-        return slots_by_id[chosen_id]
+
+        refreshed_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
+        if not isinstance(refreshed_data, list) or not refreshed_data or not all(isinstance(s, dict) for s in refreshed_data):
+            raise Exception("Nepodařilo se znovu ověřit seznam homepages po výběru.")
+        refreshed_by_id: dict[int, dict[str, Any]] = {}
+        for s in refreshed_data:
+            if "current" not in s or ("draft" in s and s["draft"] is not None and not isinstance(s["draft"], dict)):
+                raise Exception("Kritická chyba integrity: Odpověď serveru po výběru neobsahuje úplnou informaci o slotech 'current' a 'draft'.")
+            c_obj = s.get("current")
+            cid = c_obj.get("id") if isinstance(c_obj, dict) else None
+            cname = c_obj.get("name") if isinstance(c_obj, dict) else None
+            if not (isinstance(c_obj, dict) and type(cid) is int and cid > 0 and isinstance(cname, str) and bool(cname.strip())):
+                raise Exception("Kritická chyba integrity: Seznam homepages po výběru obsahuje neplatný záznam 'current'.")
+            if cid in refreshed_by_id:
+                raise Exception(f"Kritická chyba integrity: Server vrátil duplicitní homepage ID {cid} v seznamu.")
+            refreshed_by_id[cid] = s
+
+        if chosen_id not in refreshed_by_id:
+            raise Exception(f"Vybraná zdrojová homepage (ID {chosen_id}) již není v CMS dostupná (stav se během výběru změnil).")
+        refreshed_slot = refreshed_by_id[chosen_id]
+        refreshed_cur = refreshed_slot["current"]
+        if ("country" in refreshed_cur and refreshed_cur.get("country") != country_id) or not self._is_currently_published(refreshed_cur):
+            self._raise_unusable_source_pub_state(refreshed_cur, label=f"Vybraná zdrojová homepage (ID {chosen_id})")
+        return refreshed_slot
 
     def _setup_new_draft(self, country_id: int) -> tuple[dict[str, dict[str, Any]], dict[int, dict[str, Any]]]:
         self._ensure_new_transfer_allowed()
@@ -486,8 +510,14 @@ class ApiTransferWorker(ApiValidationWorker):
                     raise Exception("Kritická chyba integrity: Server vrátil duplicitní ID homepage v seznamu.")
                 seen_cids.add(cid)
 
-        if self.state.get("draft_id") is not None and any(s["current"].get("id") == self.state["draft_id"] for s in homepages_data):
+        matched_draft_in_cur = next(
+            (s["current"] for s in homepages_data if self.state.get("draft_id") is not None and s["current"].get("id") == self.state["draft_id"]),
+            None,
+        )
+        if matched_draft_in_cur is not None:
             self._invalidate_draft_state()
+            if self._describe_publication_state(matched_draft_in_cur) == "scheduled":
+                raise Exception("Přerušený draft má naplánovanou publikaci na budoucí čas. Nelze pokračovat.")
             raise Exception("Přerušený draft již byl mezitím publikován do živého vysílání. Nelze pokračovat.")
 
         matched_slots = [s for s in homepages_data if s["current"].get("id") == self.state["source_id"]]
@@ -498,8 +528,26 @@ class ApiTransferWorker(ApiValidationWorker):
         homepage_info = matched_slots[0]
         current_obj = homepage_info["current"]
         if not self.state.get("post_in_flight") and homepage_info.get("draft") is None:
-            self._invalidate_draft_state()
-            raise Exception("Přerušený draft byl pravděpodobně smazán nebo publikován.")
+            known_draft_id = self.state.get("draft_id")
+            terminal_reason = self._confirm_missing_draft_terminal(
+                country_id, self.state.get("source_id"), known_draft_id
+            )
+            if terminal_reason == "published":
+                self._invalidate_draft_state()
+                raise Exception("Přerušený draft již byl mezitím publikován nebo naplánován k publikaci. Nelze pokračovat.")
+            if terminal_reason == "deleted":
+                self._invalidate_draft_state()
+                raise Exception("Přerušený draft byl pravděpodobně smazán nebo publikován.")
+            self.state = {"preserve_recovery": True}
+            if terminal_reason == "still_exists":
+                raise Exception(
+                    f"Rozpor stavu v CMS: Přehled homepages neuvádí aktivní draft, ale detail rozpracovaného draftu "
+                    f"(ID {known_draft_id}) na serveru stále existuje. Záznam obnovy zůstal zachován – zkontrolujte stav v CMS."
+                )
+            raise Exception(
+                f"V přehledu homepages chybí rozpracovaný draft (ID {known_draft_id}), "
+                f"ale jeho smazání se nepodařilo jednoznačně ověřit. Záznam obnovy zůstal zachován – zkontrolujte stav v CMS."
+            )
         if ("country" in current_obj and current_obj.get("country") != country_id) or (
             "date_published_from" in current_obj and not self._is_currently_published(current_obj)
         ):
@@ -533,13 +581,18 @@ class ApiTransferWorker(ApiValidationWorker):
             self._raise_unexpected_draft_pub_state(homepage_info["draft"], "Přerušený draft", ". Nelze pokračovat")
 
         draft_data = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}")
-        if not isinstance(draft_data, dict) or draft_data.get("id") != self.state["draft_id"] or draft_data.get("country") != country_id:
+        if (
+            not isinstance(draft_data, dict)
+            or draft_data.get("id") != self.state["draft_id"]
+            or draft_data.get("country") != country_id
+            or not (isinstance(draft_data.get("name"), str) and bool(draft_data["name"].strip()))
+        ):
             self.state = {"preserve_recovery": True}
             raise Exception("Kritická chyba integrity: Přerušený draft patří k jiné zemi nebo má neplatnou identitu. Nelze pokračovat.")
         if draft_data.get("parent") != self.state["source_id"]:
             self.state = {"preserve_recovery": True}
             raise Exception("Kritická chyba integrity: Přerušený draft nepatří k původní živé homepage. Nelze pokračovat.")
-        if not self._is_unpublished_draft(draft_data, require_explicit=True):
+        if not self._is_unpublished_draft(draft_data, require_explicit=False):
             if self._describe_publication_state(draft_data) in ("scheduled", "published"):
                 self._invalidate_draft_state()
             else:
