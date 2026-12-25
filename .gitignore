@@ -1,5 +1,11 @@
+__pycache__/
+*.py[cod]
+build/
 data/
 test/
 test_api/
 dist/
 *.pfx
+*p12
+*.log
+recovery_state*.json

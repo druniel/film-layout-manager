@@ -4,6 +4,8 @@ from PySide6.QtCore import QLockFile
 from PySide6.QtGui import QIcon, QPixmap
 from security import APP_DIR
 from utils import get_resource_path
+from config import CURRENT_APP_VERSION
+from app_log import setup_logging
 
 class CustomSplashScreen(QSplashScreen):
     def __init__(self, image_path):
@@ -44,6 +46,7 @@ def main():
             cause = f"Chyba souborového systému při vytváření souboru zámku (kód: {lock_err})."
         QMessageBox.critical(None, "Chyba zámku aplikace", f"Nepodařilo se vytvořit soubor zámku aplikace:\n{lock_path}\n\nPříčina: {cause}")
         sys.exit()
+    setup_logging(CURRENT_APP_VERSION)
     try:
         splash = CustomSplashScreen(get_resource_path("img/splash_400.png"))
         splash.show()

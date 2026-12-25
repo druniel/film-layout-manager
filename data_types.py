@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 
+COUNTRY_IDS = {"cz": 60, "sk": 202}
 MAX_ROWS = 10
 MIN_SPACING = 4
 MAX_OCCURRENCES = 2

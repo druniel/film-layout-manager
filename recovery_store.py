@@ -4,8 +4,9 @@ import copy
 import tempfile
 from pathlib import Path
 from typing import Any
+from utils import normalize_url
 
-TRANSIENT_STATE_KEYS = ("preserve_recovery", "conflict_detected", "draft_invalidated", "post_uncertain", "uncertain_draft_id", "persist_failed", "existing_recoverable_draft", "restore_failed")
+TRANSIENT_STATE_KEYS = ("preserve_recovery", "conflict_detected", "draft_invalidated", "post_uncertain", "uncertain_draft_id", "existing_recoverable_draft", "restore_failed")
 
 def clean_persisted_state(state: dict[str, Any]) -> dict[str, Any]:
     return {k: copy.deepcopy(v) for k, v in state.items() if k not in TRANSIENT_STATE_KEYS}
@@ -68,7 +69,7 @@ def is_same_recovery_owner(state_a: Any, state_b: Any) -> bool:
     op_b = state_b.get("operation_id")
     if isinstance(op_a, str) and op_a.strip() and isinstance(op_b, str) and op_b.strip():
         return op_a == op_b
-    return (str(state_a.get("api_url", "")).strip().rstrip("/") == str(state_b.get("api_url", "")).strip().rstrip("/") and state_a.get("homepage") == state_b.get("homepage") and state_a.get("source_id") == state_b.get("source_id") and state_a.get("draft_id") == state_b.get("draft_id") and state_a.get("payload") == state_b.get("payload"))
+    return (normalize_url(state_a.get("api_url", "")) == normalize_url(state_b.get("api_url", "")) and state_a.get("homepage") == state_b.get("homepage") and state_a.get("source_id") == state_b.get("source_id") and state_a.get("draft_id") == state_b.get("draft_id") and state_a.get("payload") == state_b.get("payload"))
 
 def is_valid_recovery_data(data: Any) -> bool:
     if not isinstance(data, dict):

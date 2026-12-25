@@ -7,3 +7,6 @@ def get_resource_path(relative_path: str) -> str:
     else:
         base_path = Path(__file__).resolve().parent
     return (base_path / relative_path).as_posix()
+
+def normalize_url(url: object) -> str:
+    return str(url).strip().rstrip("/")

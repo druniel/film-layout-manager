@@ -5,24 +5,15 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
+from pathlib import Path
 from urllib.parse import urlparse, unquote
 from PySide6.QtCore import QThread, Signal
-from config import (
-    GITHUB_OWNER,
-    GITHUB_REPO,
-    EXPECTED_INSTALLER_NAMES,
-    EXPECTED_PUBLISHER,
-    EXPECTED_SIGNER_THUMBPRINT,
-)
+from config import (GITHUB_OWNER, GITHUB_REPO, EXPECTED_INSTALLER_NAMES, EXPECTED_PUBLISHER, EXPECTED_SIGNER_THUMBPRINT)
 
-ALLOWED_DOWNLOAD_HOSTS = {
-    "github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-}
+ALLOWED_DOWNLOAD_HOSTS = { "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
 MAX_INSTALLER_BYTES = 500 * 1024 * 1024
 _VERIFIED_ASSET_HASHES: dict[str, str] = {}
-
 
 def is_allowed_installer_filename(
     filename: str,
@@ -138,10 +129,17 @@ def verify_installer_signature(
     if clean_expected_thumb and thumbprint != clean_expected_thumb:
         raise ValueError("Otisk certifikátu instalátoru neodpovídá očekávanému podpisovému certifikátu.")
 
+def _remove_old_installers() -> None:
+    limit = time.time() - 24 * 60 * 60
+    for folder in Path(tempfile.gettempdir()).glob("filmana_update_*"):
+        try:
+            if folder.is_dir() and folder.stat().st_mtime < limit:
+                shutil.rmtree(folder, ignore_errors=True)
+        except OSError:
+            pass
 
 class UpdateCheckerWorker(QThread):
     update_available = Signal(str, str, str)
-    no_update_signal = Signal()
     error_signal = Signal(str)
 
     def __init__(
@@ -170,6 +168,7 @@ class UpdateCheckerWorker(QThread):
         return hex_part
 
     def run(self):
+        _remove_old_installers()
         try:
             import requests
             from packaging import version
@@ -180,20 +179,16 @@ class UpdateCheckerWorker(QThread):
 
             data = response.json()
             if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
-                self.no_update_signal.emit()
                 return
 
             latest_version = str(data.get("tag_name") or "").strip().lstrip("v")
             if not latest_version:
-                self.no_update_signal.emit()
                 return
             if version.parse(latest_version) <= version.parse(self.current_version):
-                self.no_update_signal.emit()
                 return
 
             assets = data.get("assets")
             if not isinstance(assets, list):
-                self.no_update_signal.emit()
                 return
 
             matched_assets = [
@@ -203,7 +198,6 @@ class UpdateCheckerWorker(QThread):
                 and is_allowed_installer_filename(asset.get("name", ""), self.expected_installer_names, exact_version=latest_version)
             ]
             if not matched_assets:
-                self.no_update_signal.emit()
                 return
             if len(matched_assets) > 1:
                 self.error_signal.emit("V GitHub Release bylo nalezeno více kolidujících instalačních souborů.")

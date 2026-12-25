@@ -13,6 +13,8 @@ from requests.adapters import HTTPAdapter
 from requests.exceptions import HTTPError, RequestException
 from requests.utils import get_environ_proxies
 from PySide6.QtCore import QThread, Signal
+from app_log import log
+from utils import normalize_url
 from recovery_store import clean_persisted_state, save_recovery_file_atomic, is_same_recovery_owner, is_valid_recovery_data, has_nested_recovery_backup, select_confirmed_backup
 from api_exceptions import TokenExpiredError, UncertainRequestError, DeterministicHttpError, _PutAlreadyApplied
 
@@ -30,7 +32,7 @@ class ApiHttpWorker(QThread):
     
     def __init__(self, api_url, token, homepage, payload, recovery_state = None, recovery_file: Path | str | None = None, replaceable_owner: dict[str, Any] | None = None, preferred_source_id: int | None = None, allow_homepage_prompt: bool = False):
         super().__init__()
-        self.api_url = api_url.strip().rstrip("/")
+        self.api_url = normalize_url(api_url)
         self.token = token
         self.homepage = homepage
         self.payload = payload
@@ -84,14 +86,12 @@ class ApiHttpWorker(QThread):
     def _persist_state(self) -> None:
         if self._replacement_block_reason is not None:
             self.state["preserve_recovery"] = True
-            self.state["persist_failed"] = True
             raise Exception(self._replacement_block_reason)
 
         if self.recovery_file.exists():
             if not self._check_recovery_file_ownership(allow_replaceable=True):
                 if self.state.get("draft_id") is None and not self.state.get("post_in_flight"):
                     self.state["preserve_recovery"] = True
-                self.state["persist_failed"] = True
                 raise Exception("Na disku již existuje jiný uložený rozpracovaný přenos. Zápis byl zastaven, aby nedošlo k přepsání cizí obnovy.")
             if not self.is_recovery and isinstance(self.replaceable_owner, dict):
                 try:
@@ -104,7 +104,6 @@ class ApiHttpWorker(QThread):
                     except ValueError as ve:
                         if self.state.get("draft_id") is None:
                             self.state["preserve_recovery"] = True
-                        self.state["persist_failed"] = True
                         raise Exception(str(ve))
 
         clean_state = clean_persisted_state(self.state)
@@ -118,7 +117,6 @@ class ApiHttpWorker(QThread):
         except Exception as e:
             if (self.replaceable_owner is not None or self._backup_recovery is not None) and self.state.get("draft_id") is None and not self.state.get("post_in_flight"):
                 self.state["preserve_recovery"] = True
-            self.state["persist_failed"] = True
             raise Exception(f"Kritická chyba ukládání stavu přenosu na disk: {e}")
 
         if "previous_recovery" in clean_state:
@@ -141,7 +139,6 @@ class ApiHttpWorker(QThread):
         try:
             save_recovery_file_atomic(self.recovery_file, restored, already_clean=True)
         except OSError:
-            self.state["persist_failed"] = True
             self.state["restore_failed"] = True
             return
         if preserve_note:
@@ -154,7 +151,6 @@ class ApiHttpWorker(QThread):
         try:
             self.recovery_file.unlink(missing_ok=True)
         except OSError:
-            self.state["persist_failed"] = True
             return
         self.state_persisted.emit({})
     
@@ -245,6 +241,7 @@ class ApiHttpWorker(QThread):
             try:
                 requester = self._session if self._session is not None else requests
                 response = requester.request(method, url, timeout = req_timeout, **kwargs)
+                log.info("%s %s -> %s", method, endpoint, response.status_code)
                 response.raise_for_status()
                 self._last_etag = response.headers.get("ETag")
                 return response.json()
@@ -291,6 +288,7 @@ class ApiHttpWorker(QThread):
                 else:
                     raise self._build_deterministic_http_error(f"Chyba API ({status}): {e.response.text}", status, err_cause)
             except RequestException as e:
+                log.warning("%s %s: %s", method, endpoint, e)
                 last_error = e
                 transport_failed = True
             except ValueError as e:
