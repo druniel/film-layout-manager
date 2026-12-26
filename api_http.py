@@ -223,8 +223,10 @@ class ApiHttpWorker(QThread):
     def _make_request(self, method: str, endpoint: str, retry: bool = True, before_retry = None, **kwargs):
         url = f"{self.api_url}{endpoint}"
             
-        if self._session is None and "headers" not in kwargs:
-            kwargs["headers"] = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json", "Accept-Language": "cs"}
+        if self._session is None:
+            base_headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json", "Accept-Language": "cs"}
+            extra_headers = kwargs.get("headers")
+            kwargs["headers"] = {**base_headers, **extra_headers} if isinstance(extra_headers, dict) else base_headers
                 
         max_retries = 3 if retry else 1
         last_error = None

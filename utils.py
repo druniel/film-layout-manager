@@ -9,4 +9,4 @@ def get_resource_path(relative_path: str) -> str:
     return (base_path / relative_path).as_posix()
 
 def normalize_url(url: object) -> str:
-    return str(url).strip().rstrip("/")
+    return "" if url is None else str(url).strip().rstrip("/")

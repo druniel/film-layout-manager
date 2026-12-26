@@ -14,6 +14,7 @@ class ApiTransferWorker(ApiValidationWorker):
     def _check_payload_before_post(self, template_by_cat: dict[str, dict[str, Any]]) -> None:
         problems = []
         for cat_name, plays in self.payload.items():
+            if not plays: continue
             valid_ids = self._fetch_section_valid_ids(cat_name, template_by_cat[cat_name]["id"], required_ids=set(plays))
             missing = [str(p) for p in plays if p not in valid_ids]
             if missing:

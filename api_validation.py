@@ -817,7 +817,7 @@ class ApiValidationWorker(ApiHttpWorker):
             self._invalidate_draft_state()
             if self._describe_publication_state(matched_draft_in_cur) == "scheduled":
                 self._raise_unexpected_draft_pub_state(matched_draft_in_cur, f"Kritická chyba: Cílový draft (ID {expected_draft_id})", progress_note)
-            raise Exception(f"Kritická chyba: Cílový draft (ID {expected_draft_id}) byl během přenosu publikován {progress_note}!")
+            raise Exception(f"Kritická chyba: Cílový draft (ID {expected_draft_id}) byl během přenosu publikován{progress_note}!")
 
         matched_slots = [s for s in hp_list if s["current"].get("id") == expected_source_id]
         if len(matched_slots) != 1:
