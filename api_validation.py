@@ -47,10 +47,12 @@ class ApiValidationWorker(ApiHttpWorker):
         except ValueError:
             return False
         now_from = datetime.now(timezone.utc) if dt_from.tzinfo is not None else datetime.now()
+        
         if dt_from > now_from:
             return False
 
         pub_to = hp_obj.get("date_published_to")
+        
         if pub_to is not None:
             if not isinstance(pub_to, str) or not pub_to.strip():
                 return False
@@ -102,32 +104,16 @@ class ApiValidationWorker(ApiHttpWorker):
             raise Exception(f"Kritická chyba integrity: {label} zatím není publikovaná (je pouze naplánovaná do budoucna).")
         raise Exception(f"Kritická chyba integrity: {label} není skutečně publikovaná.")
     
-    def _compare_section_metadata(
-        self,
-        cat_name: str,
-        sec_a: dict[str, Any],
-        sec_b: dict[str, Any],
-        context_label: str,
-        require_same_keys: bool = False,
-    ) -> None:
+    def _compare_section_metadata(self, cat_name: str, sec_a: dict[str, Any], sec_b: dict[str, Any], context_label: str, require_same_keys: bool = False) -> None:
         for key in SECTION_META_KEYS:
             in_a = key in sec_a
             in_b = key in sec_b
             if require_same_keys and (in_a != in_b):
                 self._raise_conflict(f"Konflikt nebo neshoda typu/parametru u sekce '{cat_name}' ({context_label}): chybějící atribut '{key}'.")
             if in_a and in_b and sec_a[key] != sec_b[key]:
-                self._raise_conflict(
-                    f"Konflikt nebo neshoda typu/žánru u sekce '{cat_name}' ({context_label}): "
-                    f"hodnota '{key}' se liší ({sec_a[key]!r} vs. {sec_b[key]!r})."
-                )
+                self._raise_conflict(f"Konflikt nebo neshoda typu/žánru u sekce '{cat_name}' ({context_label}): hodnota '{key}' se liší ({sec_a[key]!r} vs. {sec_b[key]!r}).")
                 
-    def _index_sections(
-        self,
-        raw_sections: Any,
-        missing_msg: str,
-        invalid_item_msg: str,
-        invalid_id_msg: str,
-    ) -> tuple[dict[int, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    def _index_sections(self, raw_sections: Any, missing_msg: str, invalid_item_msg: str, invalid_id_msg: str) -> tuple[dict[int, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
         if not isinstance(raw_sections, list):
             raise Exception(missing_msg)
         by_id: dict[int, dict[str, Any]] = {}
@@ -146,12 +132,7 @@ class ApiValidationWorker(ApiHttpWorker):
 
     def _extract_template_sections(self, current_detail: dict[str, Any]) -> dict[str, dict[str, Any]]:
         raw_sections = current_detail.get("sections")
-        by_id, by_name = self._index_sections(
-            raw_sections,
-            "Kritická chyba integrity: Zdrojová homepage neobsahuje platný seznam sekcí.",
-            "Kritická chyba integrity: Zdrojová homepage obsahuje neplatný záznam sekce.",
-            "Kritická chyba integrity: Zdrojová homepage obsahuje neplatné nebo duplicitní ID sekce.",
-        )
+        by_id, by_name = self._index_sections(raw_sections, "Kritická chyba integrity: Zdrojová homepage neobsahuje platný seznam sekcí.", "Kritická chyba integrity: Zdrojová homepage obsahuje neplatný záznam sekce.", "Kritická chyba integrity: Zdrojová homepage obsahuje neplatné nebo duplicitní ID sekce.")
         self._template_section_ids = set(by_id.keys())
         self._template_sections_raw = copy.deepcopy(list(by_id.values()))
         template_by_cat: dict[str, dict[str, Any]] = {}
@@ -174,10 +155,7 @@ class ApiValidationWorker(ApiHttpWorker):
             raise Exception(f"Kritická chyba integrity: Server vrátil neplatný detail zdrojové sekce '{sec_label}' (ID {template_sec_id}).")
         expected_source = self.state.get("source_id")
         if expected_source is not None and raw_td.get("homepage") != expected_source:
-            raise Exception(
-                f"Kritická chyba integrity: Detail zdrojové sekce '{sec_label}' (ID {template_sec_id}) "
-                f"nepatří ke zdrojové homepage (ID {expected_source})."
-            )
+            raise Exception(f"Kritická chyba integrity: Detail zdrojové sekce '{sec_label}' (ID {template_sec_id}) nepatří ke zdrojové homepage (ID {expected_source}).")
         if "id" in raw_td and raw_td.get("id") != template_sec_id:
             raise Exception(f"Kritická chyba integrity: Detail zdrojové sekce '{sec_label}' vrátil nesouhlasné ID.")
         self._raw_template_detail_by_id[template_sec_id] = raw_td
@@ -203,20 +181,13 @@ class ApiValidationWorker(ApiHttpWorker):
         t_summary_name = template_sec.get("name")
         if isinstance(t_summary_name, str) and t_summary_name.strip():
             if "cs" in t_names_map and t_names_map["cs"] != t_summary_name:
-                raise Exception(
-                    f"Kritická chyba integrity: Český název v detailu předlohy sekce '{cat_name}' ({t_names_map['cs']!r}) "
-                    f"neodpovídá názvu v přehledu předlohy ({t_summary_name!r})."
-                )
+                raise Exception(f"Kritická chyba integrity: Český název v detailu předlohy sekce '{cat_name}' ({t_names_map['cs']!r}) neodpovídá názvu v přehledu předlohy ({t_summary_name!r}).")
             if "cs" not in t_names_map and t_summary_name not in t_names_map.values():
-                raise Exception(
-                    f"Kritická chyba integrity: Název zdrojové sekce '{cat_name}' ({t_summary_name!r}) se nenachází v jejích překladech."
-                )
+                raise Exception(f"Kritická chyba integrity: Název zdrojové sekce '{cat_name}' ({t_summary_name!r}) se nenachází v jejích překladech.")
 
         t_items = raw_td.get("items")
         if not isinstance(t_items, list) or not self._is_valid_section_items(t_items):
-            raise Exception(
-                f"Kritická chyba integrity: Detail zdrojové sekce '{cat_name}' (ID {t_sid}) nemá platný seznam položek ('items') a vlastních popisků ('custom_names')."
-            )
+            raise Exception(f"Kritická chyba integrity: Detail zdrojové sekce '{cat_name}' (ID {t_sid}) nemá platný seznam položek ('items') a vlastních popisků ('custom_names').")
 
         if "items" in template_sec:
             ts_items = template_sec.get("items")
@@ -227,14 +198,9 @@ class ApiValidationWorker(ApiHttpWorker):
             for ts_i, td_i in zip(ts_items, t_items):
                 if "custom_names" in ts_i:
                     if self._translations_to_lang_map(ts_i["custom_names"], allow_empty=True) is None:
-                        raise Exception(
-                            f"Kritická chyba integrity: Přehled zdrojové sekce '{cat_name}' obsahuje neplatné popisky u filmu ID {td_i['play_id']}."
-                        )
+                        raise Exception(f"Kritická chyba integrity: Přehled zdrojové sekce '{cat_name}' obsahuje neplatné popisky u filmu ID {td_i['play_id']}.")
                     if not self._translations_equal(ts_i["custom_names"], td_i["custom_names"]):
-                        raise Exception(
-                            f"Kritická chyba integrity: Vlastní popisky ve zdrojové sekci '{cat_name}' u filmu ID {td_i['play_id']} "
-                            f"se liší mezi přehledem a detailem předlohy."
-                        )
+                        raise Exception( f"Kritická chyba integrity: Vlastní popisky ve zdrojové sekci '{cat_name}' u filmu ID {td_i['play_id']} se liší mezi přehledem a detailem předlohy.")
 
         cnames_by_pid: dict[int, list[dict[str, str]]] = {}
         norm_items: list[dict[str, Any]] = []
@@ -246,13 +212,7 @@ class ApiValidationWorker(ApiHttpWorker):
             cnames_by_pid[pid] = norm_cn
             norm_items.append({"play_id": pid, "custom_names": norm_cn})
 
-        normalized_td = {
-            "id": t_sid,
-            "homepage": raw_td.get("homepage"),
-            "names": self._normalize_translations_list(t_names),
-            "items": norm_items,
-            "custom_names_by_play": cnames_by_pid,
-        }
+        normalized_td = {"id": t_sid, "homepage": raw_td.get("homepage"), "names": self._normalize_translations_list(t_names), "items": norm_items, "custom_names_by_play": cnames_by_pid}
         self._template_details_by_cat[cat_name] = normalized_td
         return normalized_td
     
@@ -269,32 +229,15 @@ class ApiValidationWorker(ApiHttpWorker):
         if not isinstance(draft_sections, list):
             raise Exception("Kritická chyba integrity: Cílový draft neobsahuje platný seznam sekcí.")
         if len(draft_sections) != len(self._template_sections_raw):
-            self._raise_conflict(
-                f"Konflikt nebo neúplný klon v CMS: Počet sekcí v draftu ({len(draft_sections)}) "
-                f"neodpovídá zdrojové předloze ({len(self._template_sections_raw)})."
-            )
+            self._raise_conflict(f"Konflikt nebo neúplný klon v CMS: Počet sekcí v draftu ({len(draft_sections)}) neodpovídá zdrojové předloze ({len(self._template_sections_raw)}).")
 
         modified_ids = set(self.state.get("completed_sections", []))
         if type(self.state.get("in_flight_section")) is int:
             modified_ids.add(self.state["in_flight_section"])
         expected_draft_hp_id = draft_detail.get("id", self.state.get("draft_id"))
-
-        t_positions: list[int] = [
-            s["position"]
-            for s in self._template_sections_raw
-            if isinstance(s, dict) and type(s.get("position")) is int
-        ]
-        d_positions: list[int] = [
-            s["position"]
-            for s in draft_sections
-            if isinstance(s, dict) and type(s.get("position")) is int
-        ]
-        allow_normalized_pos = (
-            len(t_positions) == len(draft_sections)
-            and len(d_positions) == len(draft_sections)
-            and t_positions == sorted(set(t_positions))
-            and d_positions == list(range(len(draft_sections)))
-        )
+        t_positions: list[int] = [s["position"] for s in self._template_sections_raw if isinstance(s, dict) and type(s.get("position")) is int]
+        d_positions: list[int] = [s["position"] for s in draft_sections if isinstance(s, dict) and type(s.get("position")) is int]
+        allow_normalized_pos = (len(t_positions) == len(draft_sections) and len(d_positions) == len(draft_sections) and t_positions == sorted(set(t_positions)) and d_positions == list(range(len(draft_sections))))
 
         for idx, (t_sec, d_sec) in enumerate(zip(self._template_sections_raw, draft_sections), start=1):
             if not isinstance(t_sec, dict) or not isinstance(d_sec, dict):
@@ -302,15 +245,9 @@ class ApiValidationWorker(ApiHttpWorker):
             if d_sec.get("id") in self._template_section_ids:
                 self._raise_conflict(f"Kritická chyba integrity: Sekce v draftu (ID {d_sec.get('id')}) sdílí ID s publikovanou předlohou.")
             if t_sec.get("name") != d_sec.get("name"):
-                self._raise_conflict(
-                    f"Konflikt nebo neúplný klon v CMS: Pořadí nebo název sekce na pozici {idx} "
-                    f"neodpovídá předloze ({t_sec.get('name')!r} vs. {d_sec.get('name')!r})."
-                )
+                self._raise_conflict(f"Konflikt nebo neúplný klon v CMS: Pořadí nebo název sekce na pozici {idx} neodpovídá předloze ({t_sec.get('name')!r} vs. {d_sec.get('name')!r}).")
             if not allow_normalized_pos and ("position" in t_sec or "position" in d_sec) and t_sec.get("position") != d_sec.get("position"):
-                self._raise_conflict(
-                    f"Konflikt nebo neúplný klon v CMS: Pozice sekce '{t_sec.get('name') or idx}' "
-                    f"neodpovídá předloze ({t_sec.get('position')!r} vs. {d_sec.get('position')!r})."
-                )
+                self._raise_conflict(f"Konflikt nebo neúplný klon v CMS: Pozice sekce '{t_sec.get('name') or idx}' neodpovídá předloze ({t_sec.get('position')!r} vs. {d_sec.get('position')!r}).")
             sec_label = str(t_sec.get("name") or f"#{idx}")
             self._compare_section_metadata(sec_label, t_sec, d_sec, "kontrola klonu předlohy vs. draft", require_same_keys=True)
 
@@ -327,7 +264,6 @@ class ApiValidationWorker(ApiHttpWorker):
                     d_sid = d_sec.get("id")
                     if type(d_sid) is int and d_sid > 0:
                         d_items = self._fetch_clone_items(sec_label, d_sid, expected_draft_hp_id)
-
                 if not isinstance(t_items, list) or not isinstance(d_items, list):
                     self._raise_conflict(f"Kritická chyba integrity: Ruční sekce '{sec_label}' nemá platný seznam 'items'.")
                 if not all(isinstance(i, dict) and type(i.get("play_id")) is int and i["play_id"] > 0 for i in t_items):
@@ -336,10 +272,7 @@ class ApiValidationWorker(ApiHttpWorker):
                     self._raise_conflict(f"Kritická chyba integrity: Neplatné položky v klonu sekce '{sec_label}'.")
 
                 if [i["play_id"] for i in t_items] != [i["play_id"] for i in d_items]:
-                    self._raise_conflict(
-                        f"Konflikt nebo poškozený klon v CMS: Obsah ruční sekce '{sec_label}' "
-                        f"v draftu neodpovídá zdrojové předloze."
-                    )
+                    self._raise_conflict(f"Konflikt nebo poškozený klon v CMS: Obsah ruční sekce '{sec_label}' v draftu neodpovídá zdrojové předloze.")
 
                 if any(("custom_names" in ti) != ("custom_names" in di) for ti, di in zip(t_items, d_items)):
                     t_sid = t_sec.get("id")
@@ -360,23 +293,10 @@ class ApiValidationWorker(ApiHttpWorker):
                         if t_cn_map is None or d_cn_map is None:
                             self._raise_conflict(f"Kritická chyba integrity: Neplatné vlastní popisky u filmu ID {ti['play_id']} v ruční sekci '{sec_label}'.")
                         if t_cn_map != d_cn_map:
-                            self._raise_conflict(
-                                f"Konflikt nebo poškozený klon v CMS: Vlastní popisky u filmu ID {ti['play_id']} "
-                                f"v ruční sekci '{sec_label}' neodpovídají zdrojové předloze."
-                            )
+                            self._raise_conflict(f"Konflikt nebo poškozený klon v CMS: Vlastní popisky u filmu ID {ti['play_id']} v ruční sekci '{sec_label}' neodpovídají zdrojové předloze.")
 
-    def _verify_and_map_draft_sections(
-        self,
-        draft_detail: dict[str, Any],
-        template_by_cat: dict[str, dict[str, Any]] | None = None,
-    ) -> dict[int, dict[str, Any]]:
-        sections_by_id, by_name = self._index_sections(
-            draft_detail.get("sections"),
-            "Kritická chyba integrity: Cílový draft neobsahuje platný seznam sekcí.",
-            "Kritická chyba integrity: Cílový draft obsahuje neplatný záznam sekce.",
-            "Kritická chyba integrity: Cílový draft obsahuje neplatné nebo duplicitní ID sekce.",
-        )
-
+    def _verify_and_map_draft_sections(self, draft_detail: dict[str, Any], template_by_cat: dict[str, dict[str, Any]] | None = None) -> dict[int, dict[str, Any]]:
+        sections_by_id, by_name = self._index_sections(draft_detail.get("sections"), "Kritická chyba integrity: Cílový draft neobsahuje platný seznam sekcí.", "Kritická chyba integrity: Cílový draft obsahuje neplatný záznam sekce.", "Kritická chyba integrity: Cílový draft obsahuje neplatné nebo duplicitní ID sekce.")
         overlapping_ids = set(sections_by_id.keys()) & self._template_section_ids
         if overlapping_ids:
             self._raise_conflict(f"Kritická chyba integrity: Cílový draft sdílí ID sekcí ({sorted(overlapping_ids)}) s publikovanou předlohou. Zápis byl zablokován.")
@@ -393,31 +313,19 @@ class ApiValidationWorker(ApiHttpWorker):
                     self._raise_conflict(f"Konflikt v CMS: Cílová sekce '{cat_name}' (ID {expected_sid}) v draftu chybí nebo byla smazána.")
                 mapped_sec = sections_by_id[expected_sid]
                 if mapped_sec.get("name") != cat_name:
-                    self._raise_conflict(
-                        f"Konflikt v CMS: Cílová sekce ID {expected_sid} změnila název z '{cat_name}' na '{mapped_sec.get('name')}'."
-                    )
+                    self._raise_conflict(f"Konflikt v CMS: Cílová sekce ID {expected_sid} změnila název z '{cat_name}' na '{mapped_sec.get('name')}'.")
                 if len(matches) != 1 or matches[0].get("id") != expected_sid:
-                    self._raise_conflict(
-                        f"Konflikt v CMS: Pro kategorii '{cat_name}' existuje v draftu více cílových sekcí ({len(matches)}x). Mapování není jednoznačné."
-                    )
+                    self._raise_conflict(f"Konflikt v CMS: Pro kategorii '{cat_name}' existuje v draftu více cílových sekcí ({len(matches)}x). Mapování není jednoznačné.")
             else:
                 if len(matches) == 0:
                     self._raise_conflict(f"Konflikt v CMS: Kategorie '{cat_name}' v cílovém draftu neexistuje.")
                 if len(matches) > 1:
-                    self._raise_conflict(
-                        f"Konflikt v CMS: Kategorie '{cat_name}' se v cílovém draftu vyskytuje vícekrát ({len(matches)}x). Mapování není jednoznačné."
-                    )
+                    self._raise_conflict(f"Konflikt v CMS: Kategorie '{cat_name}' se v cílovém draftu vyskytuje vícekrát ({len(matches)}x). Mapování není jednoznačné.")
                 mapped_sec = matches[0]
                 new_map[cat_name] = mapped_sec["id"]
 
             if template_by_cat is not None and cat_name in template_by_cat:
-                self._compare_section_metadata(
-                    cat_name,
-                    template_by_cat[cat_name],
-                    mapped_sec,
-                    "předloha vs. draft",
-                    require_same_keys=True,
-                )
+                self._compare_section_metadata(cat_name, template_by_cat[cat_name], mapped_sec, "předloha vs. draft", require_same_keys=True)
 
         if not has_pinned_map:
             if len(set(new_map.values())) != len(new_map):
@@ -426,25 +334,15 @@ class ApiValidationWorker(ApiHttpWorker):
                 if done_id not in new_map.values():
                     self._raise_conflict(f"Kritická chyba integrity: Dříve uložená sekce ID {done_id} neodpovídá žádné vybrané kategorii.")
             self.state["section_map"] = new_map
-
+            
         return sections_by_id
     
     def _is_valid_translation(self, obj: Any) -> bool:
         if not isinstance(obj, dict) or "language" not in obj or "value" not in obj:
             return False
-        return (
-            isinstance(obj["language"], str)
-            and obj["language"] in VALID_OPENAPI_LANGUAGES
-            and isinstance(obj["value"], str)
-            and len(obj["value"]) <= 5000
-        )
+        return (isinstance(obj["language"], str) and obj["language"] in VALID_OPENAPI_LANGUAGES and isinstance(obj["value"], str) and len(obj["value"]) <= 5000)
 
-    def _translations_to_lang_map(
-        self,
-        raw_list: Any,
-        allow_empty: bool = True,
-        require_nonblank: bool = False,
-    ) -> dict[str, str] | None:
+    def _translations_to_lang_map(self, raw_list: Any, allow_empty: bool = True, require_nonblank: bool = False) -> dict[str, str] | None:
         if not isinstance(raw_list, list):
             return None
         if not allow_empty and not raw_list:
@@ -516,29 +414,18 @@ class ApiValidationWorker(ApiHttpWorker):
         summary_name = draft_sec.get("name")
         if isinstance(summary_name, str) and summary_name.strip():
             if "cs" in names_map and names_map["cs"] != summary_name:
-                self._raise_conflict(
-                    f"Konflikt nebo neshoda názvu u sekce '{cat_name}' (ID {section_id}): "
-                    f"český překlad v detailu ({names_map['cs']!r}) neodpovídá názvu v přehledu draftu ({summary_name!r})."
-                )
+                self._raise_conflict(f"Konflikt nebo neshoda názvu u sekce '{cat_name}' (ID {section_id}): český překlad v detailu ({names_map['cs']!r}) neodpovídá názvu v přehledu draftu ({summary_name!r}).")
             if "cs" not in names_map and summary_name not in names_map.values():
-                self._raise_conflict(
-                    f"Konflikt nebo neshoda názvu u sekce '{cat_name}' (ID {section_id}): "
-                    f"název v přehledu draftu ({summary_name!r}) chybí v překladech detailu sekce."
-                )
+                self._raise_conflict(f"Konflikt nebo neshoda názvu u sekce '{cat_name}' (ID {section_id}): název v přehledu draftu ({summary_name!r}) chybí v překladech detailu sekce.")
 
         tmpl_detail = self._ensure_template_section_detail(cat_name, template_sec) if template_sec is not None else self._template_details_by_cat.get(cat_name)
         if isinstance(tmpl_detail, dict):
             if not self._translations_equal(names_val, tmpl_detail["names"]):
-                self._raise_conflict(
-                    f"Konflikt nebo ztráta překladu názvu u sekce '{cat_name}' (ID {section_id}): "
-                    f"lokalizované názvy v detailu sekce neodpovídají zdrojové předloze."
-                )
+                self._raise_conflict(f"Konflikt nebo ztráta překladu názvu u sekce '{cat_name}' (ID {section_id}): lokalizované názvy v detailu sekce neodpovídají zdrojové předloze.")
 
         items_val = section_detail.get("items")
         if not isinstance(items_val, list) or not self._is_valid_section_items(items_val):
-            raise Exception(
-                f"Kritická chyba integrity: Sekce '{cat_name}' (ID {section_id}) nemá kompletní seznam položek ('items') a vlastních titulků ('custom_names')."
-            )
+            raise Exception(f"Kritická chyba integrity: Sekce '{cat_name}' (ID {section_id}) nemá kompletní seznam položek ('items') a vlastních titulků ('custom_names').")
 
         draft_items = draft_sec.get("items")
         if not isinstance(draft_items, list) or not all(isinstance(i, dict) and type(i.get("play_id")) is int and i["play_id"] > 0 for i in draft_items):
@@ -551,76 +438,37 @@ class ApiValidationWorker(ApiHttpWorker):
         for d_item, det_item in zip(draft_items, items_val):
             if "custom_names" in d_item:
                 if self._translations_to_lang_map(d_item["custom_names"], allow_empty=True) is None:
-                    raise Exception(
-                        f"Kritická chyba integrity: Přehled sekce '{cat_name}' (ID {section_id}) obsahuje neplatné popisky u filmu ID {det_item['play_id']}."
-                    )
+                    raise Exception(f"Kritická chyba integrity: Přehled sekce '{cat_name}' (ID {section_id}) obsahuje neplatné popisky u filmu ID {det_item['play_id']}.")
                 if not self._translations_equal(d_item["custom_names"], det_item["custom_names"]):
-                    self._raise_conflict(
-                        f"Konflikt nebo ztráta vlastního popisku u sekce '{cat_name}' (ID {section_id}), film ID {det_item['play_id']}: "
-                        f"přehled draftu a detail sekce vracejí odlišné 'custom_names'."
-                    )
+                    self._raise_conflict(f"Konflikt nebo ztráta vlastního popisku u sekce '{cat_name}' (ID {section_id}), film ID {det_item['play_id']}: přehled draftu a detail sekce vracejí odlišné 'custom_names'.")
 
         if mode == "pre_put":
             ref_t_items = tmpl_detail["items"] if isinstance(tmpl_detail, dict) else (template_sec.get("items") if isinstance(template_sec, dict) else None)
             if isinstance(ref_t_items, list):
                 tmpl_plays = [i["play_id"] for i in ref_t_items if isinstance(i, dict) and type(i.get("play_id")) is int]
                 if detail_plays != tmpl_plays:
-                    self._raise_conflict(
-                        f"Konflikt v CMS u sekce '{cat_name}' (ID {section_id}): "
-                        f"Seznam nebo pořadí filmů v draftu neodpovídá zdrojové předloze před prvním zápisem."
-                    )
+                    self._raise_conflict(f"Konflikt v CMS u sekce '{cat_name}' (ID {section_id}): Seznam nebo pořadí filmů v draftu neodpovídá zdrojové předloze před prvním zápisem.")
                 for t_item, det_item in zip(ref_t_items, items_val):
                     if "custom_names" in t_item and not self._translations_equal(t_item["custom_names"], det_item["custom_names"]):
-                        self._raise_conflict(
-                            f"Konflikt nebo ztráta vlastního popisku u sekce '{cat_name}' (ID {section_id}), film ID {det_item['play_id']}: "
-                            f"vlastní popisky v draftu neodpovídají zdrojové předloze."
-                        )
+                        self._raise_conflict(f"Konflikt nebo ztráta vlastního popisku u sekce '{cat_name}' (ID {section_id}), film ID {det_item['play_id']}: vlastní popisky v draftu neodpovídají zdrojové předloze.")
         elif mode == "post_put" and isinstance(tmpl_detail, dict):
             tmpl_cnames_by_pid = tmpl_detail["custom_names_by_play"]
             for det_item in items_val:
                 pid = det_item["play_id"]
                 expected_cn = tmpl_cnames_by_pid.get(pid, [])
                 if not self._translations_equal(det_item["custom_names"], expected_cn):
-                    self._raise_conflict(
-                        f"Ověření selhalo u sekce '{cat_name}' (ID {section_id}), film ID {pid}: "
-                        f"uložené vlastní popisky ('custom_names') neodpovídají zdrojové předloze."
-                    )
+                    self._raise_conflict(f"Ověření selhalo u sekce '{cat_name}' (ID {section_id}), film ID {pid}: uložené vlastní popisky ('custom_names') neodpovídají zdrojové předloze.")
 
         clean_names = self._normalize_translations_list(names_val)
-        clean_items = [
-            {"play_id": i["play_id"], "custom_names": self._normalize_translations_list(i["custom_names"])}
-            for i in items_val
-        ]
-        meta = {
-            k: copy.deepcopy(section_detail.get(k, draft_sec.get(k)))
-            for k in SECTION_META_KEYS
-            if k != "landing_page" and (k in section_detail or k in draft_sec)
-        }
-        return {
-            "id": section_id,
-            "homepage": section_detail.get("homepage"),
-            "summary_name": draft_sec.get("name"),
-            "landing_page": lp_val,
-            "names": clean_names,
-            "items": clean_items,
-            "meta": meta,
-            "etag": etag,
-        }
+        clean_items = [{"play_id": i["play_id"], "custom_names": self._normalize_translations_list(i["custom_names"])} for i in items_val]
+        meta = {k: copy.deepcopy(section_detail.get(k, draft_sec.get(k))) for k in SECTION_META_KEYS if k != "landing_page" and (k in section_detail or k in draft_sec)}
+        return {"id": section_id, "homepage": section_detail.get("homepage"), "summary_name": draft_sec.get("name"), "landing_page": lp_val, "names": clean_names, "items": clean_items, "meta": meta, "etag": etag}
 
-    def _assert_no_section_conflict(
-        self,
-        cat_name: str,
-        section_id: int,
-        expected_snap: dict[str, Any],
-        fresh_snap: dict[str, Any],
-        template_sec: dict[str, Any] | None = None,
-    ) -> None:
+    def _assert_no_section_conflict(self, cat_name: str, section_id: int, expected_snap: dict[str, Any], fresh_snap: dict[str, Any], template_sec: dict[str, Any] | None = None) -> None:
         reasons: list[str] = []
         if expected_snap.get("id") != fresh_snap.get("id") or expected_snap.get("homepage") != fresh_snap.get("homepage"):
             reasons.append("změna identity sekce nebo draftu")
-        if expected_snap.get("summary_name") != fresh_snap.get("summary_name") or not self._translations_equal(
-            expected_snap.get("names"), fresh_snap.get("names")
-        ):
+        if expected_snap.get("summary_name") != fresh_snap.get("summary_name") or not self._translations_equal(expected_snap.get("names"), fresh_snap.get("names")):
             reasons.append("změna názvu nebo jazykového překladu")
         if expected_snap.get("landing_page") != fresh_snap.get("landing_page") or expected_snap.get("meta") != fresh_snap.get("meta"):
             reasons.append("změna typu, žánru nebo parametrů sekce")
@@ -660,26 +508,10 @@ class ApiValidationWorker(ApiHttpWorker):
         if reasons:
             self.state["conflict_detected"] = True
             reason_str = ", ".join(reasons)
-            raise Exception(
-                f"Konflikt souběžné úpravy u sekce '{cat_name}' (ID {section_id}): "
-                f"Od načtení došlo v CMS ke změně ({reason_str}). Přenos byl zastaven, aby nedošlo k přepsání změn editora."
-            )
+            raise Exception(f"Konflikt souběžné úpravy u sekce '{cat_name}' (ID {section_id}): Od načtení došlo v CMS ke změně ({reason_str}). Přenos byl zastaven, aby nedošlo k přepsání změn editora.")
 
-    def _is_own_applied_put(
-        self,
-        cat_name: str,
-        saved_snap: dict[str, Any],
-        fresh_snap: dict[str, Any],
-        template_sec: dict[str, Any] | None = None,
-    ) -> bool:
-        if (
-            saved_snap.get("id") != fresh_snap.get("id")
-            or saved_snap.get("homepage") != fresh_snap.get("homepage")
-            or saved_snap.get("summary_name") != fresh_snap.get("summary_name")
-            or not self._translations_equal(saved_snap.get("names"), fresh_snap.get("names"))
-            or saved_snap.get("landing_page") != fresh_snap.get("landing_page")
-            or saved_snap.get("meta") != fresh_snap.get("meta")
-        ):
+    def _is_own_applied_put(self, cat_name: str, saved_snap: dict[str, Any], fresh_snap: dict[str, Any], template_sec: dict[str, Any] | None = None) -> bool:
+        if (saved_snap.get("id") != fresh_snap.get("id") or saved_snap.get("homepage") != fresh_snap.get("homepage") or saved_snap.get("summary_name") != fresh_snap.get("summary_name") or not self._translations_equal(saved_snap.get("names"), fresh_snap.get("names")) or saved_snap.get("landing_page") != fresh_snap.get("landing_page") or saved_snap.get("meta") != fresh_snap.get("meta")):
             return False
         saved_items = saved_snap.get("items")
         fresh_items = fresh_snap.get("items")
@@ -699,27 +531,10 @@ class ApiValidationWorker(ApiHttpWorker):
                 return False
         return True
 
-    def _build_completed_snapshot(
-        self,
-        cat_name: str,
-        snap_source: dict[str, Any],
-        plays_list: list[int],
-        orig_items: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        orig_cnames = {
-            i["play_id"]: self._normalize_translations_list(i.get("custom_names") or [])
-            for i in orig_items
-            if isinstance(i, dict) and type(i.get("play_id")) is int
-        }
+    def _build_completed_snapshot(self, cat_name: str, snap_source: dict[str, Any], plays_list: list[int], orig_items: list[dict[str, Any]]) -> dict[str, Any]:
+        orig_cnames = {i["play_id"]: self._normalize_translations_list(i.get("custom_names") or []) for i in orig_items if isinstance(i, dict) and type(i.get("play_id")) is int}
         cnames_map = {str(pid): orig_cnames.get(pid, []) for pid in plays_list}
-        return {
-            "summary_name": cat_name,
-            "landing_page": snap_source["landing_page"],
-            "names": self._normalize_translations_list(snap_source["names"]),
-            "plays": list(plays_list),
-            "meta": copy.deepcopy(snap_source.get("meta", {})),
-            "custom_names_map": cnames_map,
-        }
+        return {"summary_name": cat_name, "landing_page": snap_source["landing_page"], "names": self._normalize_translations_list(snap_source["names"]), "plays": list(plays_list), "meta": copy.deepcopy(snap_source.get("meta", {})), "custom_names_map": cnames_map}
         
     def _check_completed_items_in_draft(self, draft_detail: dict[str, Any], progress_note: str, sections_by_id: dict[int, dict[str, Any]] | None = None) -> None:
         sec_map = self.state.get("section_map")
@@ -738,17 +553,9 @@ class ApiValidationWorker(ApiHttpWorker):
                 self._raise_conflict(f"Kritická chyba integrity: Již uložená sekce '{done_name}' (ID {done_id}) nemá v přehledu draftu seznam 'items'{progress_note}.")
             actual_plays = [i.get("play_id") for i in done_items if isinstance(i, dict)]
             if actual_plays != self.payload.get(done_name):
-                self._raise_conflict(
-                    f"Konflikt v CMS: Obsah již uložené sekce '{done_name}' (ID {done_id}) byl v průběhu přenosu změněn{progress_note}."
-                )
+                self._raise_conflict(f"Konflikt v CMS: Obsah již uložené sekce '{done_name}' (ID {done_id}) byl v průběhu přenosu změněn{progress_note}.")
 
-    def _confirm_missing_draft_terminal(
-        self,
-        country_id: int,
-        expected_source_id: int | None,
-        expected_draft_id: int | None,
-        retry: bool = True,
-    ) -> str:
+    def _confirm_missing_draft_terminal(self, country_id: int, expected_source_id: int | None, expected_draft_id: int | None, retry: bool = True) -> str:
         if not (type(expected_draft_id) is int and expected_draft_id > 0):
             return "unconfirmed"
         detail_not_found = False
@@ -787,7 +594,6 @@ class ApiValidationWorker(ApiHttpWorker):
         matched = [s for s in recheck_list if s["current"].get("id") == expected_source_id]
         if len(matched) != 1:
             return "published" if detail_pub_terminal else "unconfirmed"
-
         recheck_drf = matched[0].get("draft")
         if detail_not_found and recheck_drf is None:
             return "deleted"
@@ -802,17 +608,14 @@ class ApiValidationWorker(ApiHttpWorker):
         expected_source_id = self.state.get("source_id")
         done_cnt = len(self.state.get("completed_sections", []))
         progress_note = f" (před zastavením bylo zapsáno {done_cnt} z {len(self.payload)} sekcí)" if done_cnt > 0 else ""
-
         hp_list = self._make_request("GET", f"/admin/homepages?country={country_id}", retry=retry)
         problem = self._slots_problem(hp_list)
+        
         if problem:
             reason = {"list": "Nepodařilo se jednoznačně ověřit aktivní slot homepage", "slot": "Odpověď serveru neobsahuje úplnou informaci o slotech 'current' a 'draft'", "current": "Nepodařilo se jednoznačně ověřit aktivní produkční homepage",}[problem]
             raise Exception(f"Chyba vazby: {reason}{progress_note}.")
 
-        matched_draft_in_cur = next(
-            (s["current"] for s in hp_list if expected_draft_id is not None and s["current"].get("id") == expected_draft_id),
-            None,
-        )
+        matched_draft_in_cur = next((s["current"] for s in hp_list if expected_draft_id is not None and s["current"].get("id") == expected_draft_id), None)
         if matched_draft_in_cur is not None:
             self._invalidate_draft_state()
             if self._describe_publication_state(matched_draft_in_cur) == "scheduled":
@@ -828,19 +631,12 @@ class ApiValidationWorker(ApiHttpWorker):
         cur_obj = hp_slot["current"]
         drf_obj = hp_slot.get("draft")
 
-        if ("country" in cur_obj and cur_obj.get("country") != country_id) or (
-            "date_published_from" in cur_obj and not self._is_currently_published(cur_obj)
-        ):
+        if ("country" in cur_obj and cur_obj.get("country") != country_id) or ("date_published_from" in cur_obj and not self._is_currently_published(cur_obj)):
             raise Exception(f"Chyba vazby: Během přenosu se změnila nebo zneplatnila aktuální produkční verze homepage{progress_note}.")
 
         if "date_published_from" not in cur_obj or "country" not in cur_obj:
             cur_detail = self._make_request("GET", f"/admin/homepages/{expected_source_id}", retry=retry)
-            if (
-                not isinstance(cur_detail, dict)
-                or cur_detail.get("id") != expected_source_id
-                or cur_detail.get("country") != country_id
-                or not self._is_currently_published(cur_detail)
-            ):
+            if (not isinstance(cur_detail, dict) or cur_detail.get("id") != expected_source_id or cur_detail.get("country") != country_id or not self._is_currently_published(cur_detail)):
                 raise Exception(f"Chyba vazby: Detail produkční homepage již není platně publikován pro danou zemi{progress_note}.")
 
         if drf_obj is None:
@@ -852,13 +648,8 @@ class ApiValidationWorker(ApiHttpWorker):
                 self._invalidate_draft_state()
                 raise Exception(f"Chyba vazby: Cílový draft (ID {expected_draft_id}) již není aktivním draftem homepage{progress_note}.")
             if terminal_reason == "still_exists":
-                raise Exception(
-                    f"Rozpor stavu v CMS: Přehled homepages neuvádí aktivní draft, ale detail cílového draftu (ID {expected_draft_id}) "
-                    f"na serveru stále existuje{progress_note}."
-                )
-            raise Exception(
-                f"Chyba vazby: V přehledu homepages chybí cílový draft (ID {expected_draft_id}) a jeho stav se nepodařilo jednoznačně ověřit{progress_note}."
-            )
+                raise Exception(f"Rozpor stavu v CMS: Přehled homepages neuvádí aktivní draft, ale detail cílového draftu (ID {expected_draft_id}) na serveru stále existuje{progress_note}.")
+            raise Exception(f"Chyba vazby: V přehledu homepages chybí cílový draft (ID {expected_draft_id}) a jeho stav se nepodařilo jednoznačně ověřit{progress_note}.")
 
         if not isinstance(drf_obj, dict) or not (type(drf_obj.get("id")) is int and drf_obj["id"] > 0):
             raise Exception(f"Chyba vazby: Nepodařilo se jednoznačně ověřit aktivní draft homepage{progress_note}.")
@@ -876,28 +667,18 @@ class ApiValidationWorker(ApiHttpWorker):
             self._raise_unexpected_draft_pub_state(drf_obj, f"Kritická chyba: Cílový draft (ID {expected_draft_id})", progress_note)
 
         draft_detail = self._make_request("GET", f"/admin/homepages/{expected_draft_id}", retry=retry)
-        if (
-            not isinstance(draft_detail, dict)
-            or draft_detail.get("id") != expected_draft_id
-            or draft_detail.get("id") == expected_source_id
-            or draft_detail.get("country") != country_id
-            or draft_detail.get("parent") != expected_source_id
-            or not (isinstance(draft_detail.get("name"), str) and bool(draft_detail["name"].strip()))
-        ):
+        if (not isinstance(draft_detail, dict) or draft_detail.get("id") != expected_draft_id or draft_detail.get("id") == expected_source_id or draft_detail.get("country") != country_id or draft_detail.get("parent") != expected_source_id or not (isinstance(draft_detail.get("name"), str) and bool(draft_detail["name"].strip()))):
             raise Exception(f"Kritická chyba integrity: Detail draftu (ID {expected_draft_id}) neodpovídá očekávané identitě, zemi nebo předloze{progress_note}.")
-
         if not self._is_unpublished_draft(draft_detail):
             if self._describe_publication_state(draft_detail) in ("scheduled", "published"):
                 self._invalidate_draft_state()
             self._raise_unexpected_draft_pub_state(draft_detail, f"Kritická chyba: Cílový draft (ID {expected_draft_id})", progress_note)
-
         self._verify_full_clone_structure(draft_detail)
 
         mapped_by_id: dict[int, dict[str, Any]] | None = None
         if isinstance(self.state.get("section_map"), dict):
             mapped_by_id = self._verify_and_map_draft_sections(draft_detail)
             self._check_completed_items_in_draft(draft_detail, progress_note, sections_by_id=mapped_by_id)
-
         if expected_section_id is not None:
             draft_sec_ids = set(mapped_by_id.keys()) if mapped_by_id is not None else {s.get("id") for s in draft_detail.get("sections", []) if isinstance(s, dict)}
             if expected_section_id not in draft_sec_ids:

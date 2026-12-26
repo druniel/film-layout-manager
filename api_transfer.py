@@ -22,14 +22,7 @@ class ApiTransferWorker(ApiValidationWorker):
         if problems:
             raise Exception("Tyto filmy podle CMS do kategorie nepatří, draft nebyl vytvořen:\n" + "\n".join(problems))
     
-    def _fetch_fresh_section_snap(
-        self,
-        country_id: int,
-        cat_name: str,
-        section_id: int,
-        template_sec: dict[str, Any] | None,
-        retry: bool = True,
-    ) -> dict[str, Any]:
+    def _fetch_fresh_section_snap( self, country_id: int, cat_name: str, section_id: int, template_sec: dict[str, Any] | None, retry: bool = True, ) -> dict[str, Any]:
         cur_draft = self._verify_active_draft(country_id, expected_section_id=section_id, retry=retry)
         cur_by_id = self._sections_by_id(cur_draft)
         if section_id not in cur_by_id:
@@ -44,31 +37,15 @@ class ApiTransferWorker(ApiValidationWorker):
                 cur_draft = self._verify_active_draft(country_id, expected_section_id=section_id, retry=retry)
                 cur_by_id = self._sections_by_id(cur_draft)
                 draft_sec = cur_by_id[section_id]
-        return self._validate_and_snapshot_section(
-            cat_name, section_id, draft_sec, fresh_detail, template_sec, etag=fresh_etag, mode="in_flight"
-        )
+        return self._validate_and_snapshot_section( cat_name, section_id, draft_sec, fresh_detail, template_sec, etag=fresh_etag, mode="in_flight")
 
-    def _verify_before_put_retry(
-        self,
-        country_id: int,
-        cat_name: str,
-        section_id: int,
-        expected_snap: dict[str, Any],
-        template_sec: dict[str, Any] | None,
-    ) -> None:
+    def _verify_before_put_retry( self, country_id: int, cat_name: str, section_id: int, expected_snap: dict[str, Any], template_sec: dict[str, Any] | None, ) -> None:
         fresh_snap = self._fetch_fresh_section_snap(country_id, cat_name, section_id, template_sec, retry=True)
         if self._is_own_applied_put(cat_name, expected_snap, fresh_snap, template_sec):
             raise _PutAlreadyApplied()
         self._assert_no_section_conflict(cat_name, section_id, expected_snap, fresh_snap, template_sec)
 
-    def _reconcile_uncertain_put(
-        self,
-        country_id: int,
-        cat_name: str,
-        section_id: int,
-        expected_snap: dict[str, Any],
-        template_sec: dict[str, Any] | None,
-    ) -> bool:
+    def _reconcile_uncertain_put( self, country_id: int, cat_name: str, section_id: int, expected_snap: dict[str, Any], template_sec: dict[str, Any] | None, ) -> bool:
         try:
             fresh_snap = self._fetch_fresh_section_snap(country_id, cat_name, section_id, template_sec, retry=False)
         except (UncertainRequestError, TokenExpiredError):
@@ -87,7 +64,6 @@ class ApiTransferWorker(ApiValidationWorker):
         data = self.recovery_input
         if not isinstance(data, dict) or not is_valid_recovery_data(data):
             raise Exception("Kritická chyba: Obnovená data mají neplatnou strukturu. Nelze pokračovat.")
-
         if normalize_url(data["api_url"]) != self.api_url:
             raise Exception("Kritická chyba: Obnovená data mají jinou URL API než aktuální nastavení. Nelze pokračovat.")
         if data["homepage"] != self.homepage:
@@ -116,7 +92,6 @@ class ApiTransferWorker(ApiValidationWorker):
                 raise Exception(f"Kritická chyba: Do sekce '{section_name}' se snažíte odeslat nečíselné nebo nekladné ID.")
             if len(plays_list) != len(set(plays_list)):
                 raise Exception(f"Kritická chyba: Do sekce '{section_name}' se snažíte odeslat duplicitní ID.")
-
         if self.homepage not in dt.COUNTRY_IDS:
             raise Exception(f"Kritická chyba: Neplatný region '{self.homepage}'. Očekává se 'cz' nebo 'sk'.")
         return dt.COUNTRY_IDS[self.homepage]
@@ -153,9 +128,7 @@ class ApiTransferWorker(ApiValidationWorker):
                 self.state.pop("previous_recovery", None)
                 self._restore_or_clear_persisted_state(preserve_note=False)
                 self.state["post_uncertain"] = True
-                raise Exception(
-                    "Při vytváření draftu došlo k chybě spojení a mezitím se v CMS změnila aktivní produkční homepage. Zkontrolujte stav v CMS."
-                )
+                raise Exception("Při vytváření draftu došlo k chybě spojení a mezitím se v CMS změnila aktivní produkční homepage. Zkontrolujte stav v CMS.")
             drf_after = matched_after[0].get("draft")
             if drf_after is not None:
                 found_id = drf_after.get("id")
@@ -164,19 +137,10 @@ class ApiTransferWorker(ApiValidationWorker):
                 self._restore_or_clear_persisted_state(preserve_note=False)
                 self.state["post_uncertain"] = True
                 self.state["uncertain_draft_id"] = found_id
-                raise Exception(
-                    f"Při vytváření draftu došlo k chybě spojení. Draft byl ale mezitím vytvořen (ID {found_id}) "
-                    f"a nelze ověřit, zda patří k tomuto přenosu. Zkontrolujte v CMS."
-                )
+                raise Exception(f"Při vytváření draftu došlo k chybě spojení. Draft byl ale mezitím vytvořen (ID {found_id}) a nelze ověřit, zda patří k tomuto přenosu. Zkontrolujte v CMS.")
             raise Exception(f"Při vytváření draftu došlo k výpadku nebo vypršení spojení. Kontrolní čtení zatím draft neukázalo, server však může požadavek ještě dokončovat – výsledek je neověřen. Zkontrolujte stav v CMS. Detail: {str(e)}")
 
-    def _finalize_created_draft(
-        self,
-        country_id: int,
-        current_id: int,
-        post_draft_data: dict[str, Any],
-        template_by_cat: dict[str, dict[str, Any]],
-    ) -> dict[int, dict[str, Any]]:
+    def _finalize_created_draft( self, country_id: int, current_id: int, post_draft_data: dict[str, Any], template_by_cat: dict[str, dict[str, Any]], ) -> dict[int, dict[str, Any]]:
         new_draft_id = post_draft_data["id"]
         if new_draft_id == current_id:
             self._invalidate_draft_state()
@@ -210,20 +174,10 @@ class ApiTransferWorker(ApiValidationWorker):
             for cat_name, sec_id in sec_map_check.items():
                 p_sec = post_sections_by_id[sec_id]
                 d_sec = draft_sections_by_id[sec_id]
-                items_changed = (
-                    "items" in p_sec
-                    and "items" in d_sec
-                    and [i.get("play_id") for i in p_sec.get("items", []) if isinstance(i, dict)]
-                    != [i.get("play_id") for i in d_sec.get("items", []) if isinstance(i, dict)]
-                )
-                lp_changed = (
-                    "landing_page" in p_sec
-                    and "landing_page" in d_sec
-                    and p_sec.get("landing_page") != d_sec.get("landing_page")
-                )
+                items_changed = ("items" in p_sec and "items" in d_sec and [i.get("play_id") for i in p_sec.get("items", []) if isinstance(i, dict)] != [i.get("play_id") for i in d_sec.get("items", []) if isinstance(i, dict)])
+                lp_changed = ("landing_page" in p_sec and "landing_page" in d_sec and p_sec.get("landing_page") != d_sec.get("landing_page"))
                 if items_changed or lp_changed:
                     self._raise_conflict(f"Konflikt souběžné úpravy: Sekce '{cat_name}' (ID {sec_id}) se změnila ihned po založení draftu.")
-
         return draft_sections_by_id
 
     def _ensure_new_transfer_allowed(self) -> None:
@@ -237,10 +191,7 @@ class ApiTransferWorker(ApiValidationWorker):
                 existing = None
             if has_nested_recovery_backup(existing):
                 self.state["preserve_recovery"] = True
-                raise Exception(
-                    "Nelze zahájit další nový přenos, dokud není vyřešen předchozí neověřený pokus se zálohou rozpracovaného přenosu. "
-                    "Nejprve zkontrolujte stav v CMS a zvolte 'Dokončit přenos' nebo 'Vrátit původní přenos'."
-                )
+                raise Exception("Nelze zahájit další nový přenos, dokud není vyřešen předchozí neověřený pokus se zálohou rozpracovaného přenosu. Nejprve zkontrolujte stav v CMS a zvolte 'Dokončit přenos' nebo 'Vrátit původní přenos'.")
 
     def _select_source_homepage_slot(self, country_id: int, homepages_data: list[Any]) -> dict[str, Any]:
         if not all(isinstance(s, dict) for s in homepages_data):
@@ -272,26 +223,14 @@ class ApiTransferWorker(ApiValidationWorker):
             is_pub = self._is_currently_published(c_obj)
             drf_obj = s.get("draft")
             drf_id = drf_obj.get("id") if isinstance(drf_obj, dict) else None
-            options.append({
-                "id": cid,
-                "name": cname.strip(),
-                "published": bool(is_pub),
-                "pub_state": self._describe_publication_state(c_obj),
-                "date_published_from": c_obj.get("date_published_from") if isinstance(c_obj.get("date_published_from"), str) else None,
-                "updated": c_obj.get("updated") if isinstance(c_obj.get("updated"), str) else None,
-                "draft_id": drf_id if (type(drf_id) is int and drf_id > 0) else None,
-                "draft_name": drf_obj.get("name") if (isinstance(drf_obj, dict) and isinstance(drf_obj.get("name"), str)) else None,
-                "selectable": bool(is_pub and is_country_ok),
-            })
+            options.append({"id": cid, "name": cname.strip(), "published": bool(is_pub), "pub_state": self._describe_publication_state(c_obj), "date_published_from": c_obj.get("date_published_from") if isinstance(c_obj.get("date_published_from"), str) else None, "updated": c_obj.get("updated") if isinstance(c_obj.get("updated"), str) else None, "draft_id": drf_id if (type(drf_id) is int and drf_id > 0) else None, "draft_name": drf_obj.get("name") if (isinstance(drf_obj, dict) and isinstance(drf_obj.get("name"), str)) else None, "selectable": bool(is_pub and is_country_ok)})
 
         if self.preferred_source_id is not None:
             if self.preferred_source_id not in slots_by_id:
                 raise Exception(f"Vybraná zdrojová homepage (ID {self.preferred_source_id}) nebyla pro tuto zemi v CMS nalezena.")
             return slots_by_id[self.preferred_source_id]
-
         if not self.allow_homepage_prompt:
             raise Exception("Server vrátil více homepages nebo neplatný formát. Výběr není jednoznačný.")
-
         if not any(opt["selectable"] for opt in options):
             raise Exception("Pro tuto zemi nebyla v CMS nalezena žádná publikovaná homepage, ze které by bylo možné založit draft.")
 
@@ -305,11 +244,12 @@ class ApiTransferWorker(ApiValidationWorker):
         if chosen_id not in slots_by_id:
             raise Exception(f"Vybraná zdrojová homepage (ID {chosen_id}) není platná.")
         self.preferred_source_id = chosen_id
-
         refreshed_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
+        
         if not isinstance(refreshed_data, list) or not refreshed_data or not all(isinstance(s, dict) for s in refreshed_data):
             raise Exception("Nepodařilo se znovu ověřit seznam homepages po výběru.")
         refreshed_by_id: dict[int, dict[str, Any]] = {}
+        
         for s in refreshed_data:
             if "current" not in s or ("draft" in s and s["draft"] is not None and not isinstance(s["draft"], dict)):
                 raise Exception("Kritická chyba integrity: Odpověď serveru po výběru neobsahuje úplnou informaci o slotech 'current' a 'draft'.")
@@ -339,19 +279,10 @@ class ApiTransferWorker(ApiValidationWorker):
         active_draft = homepage_info.get("draft")
         if active_draft is not None:
             active_draft_id = active_draft.get("id") if isinstance(active_draft, dict) else None
-            if (
-                isinstance(self.replaceable_owner, dict)
-                and active_draft_id is not None
-                and active_draft_id == self.replaceable_owner.get("draft_id")
-                and normalize_url(self.replaceable_owner.get("api_url", "")) == self.api_url
-                and self.replaceable_owner.get("homepage") == self.homepage
-            ):
+            if (isinstance(self.replaceable_owner, dict) and active_draft_id is not None and active_draft_id == self.replaceable_owner.get("draft_id") and normalize_url(self.replaceable_owner.get("api_url", "")) == self.api_url and self.replaceable_owner.get("homepage") == self.homepage):
                 self.state["preserve_recovery"] = True
                 self.state["existing_recoverable_draft"] = True
-                raise Exception(
-                    f"V CMS je už aktivní draft (ID {active_draft_id} z vašeho rozpracovaného přenosu). "
-                    f"Původní záznam obnovy zůstal zachován."
-                )
+                raise Exception(f"V CMS je už aktivní draft (ID {active_draft_id} z vašeho rozpracovaného přenosu). Původní záznam obnovy zůstal zachován.")
             if self.replaceable_owner is not None:
                 self.state["preserve_recovery"] = True
             if active_draft_id is not None:
@@ -392,7 +323,6 @@ class ApiTransferWorker(ApiValidationWorker):
 
         draft_payload = {"country": country_id, "name": current_name, "template": current_id}
         self.status_info.emit(f"Server: {self.api_url} | Země: {self.homepage.upper()} ({country_id}) | Zdrojová homepage ID: {current_id}")
-
         post_draft_data = self._create_draft_post(country_id, draft_payload)
         draft_sections_by_id = self._finalize_created_draft(country_id, current_id, post_draft_data, template_by_cat)
         return template_by_cat, draft_sections_by_id
@@ -409,28 +339,14 @@ class ApiTransferWorker(ApiValidationWorker):
             self.state["post_uncertain"] = True
             if found_id is not None:
                 self.state["uncertain_draft_id"] = found_id
-            raise Exception(
-                f"Předchozí vytváření draftu bylo přerušeno před uložením ID. V CMS nyní existuje draft (ID {found_id}), "
-                f"u kterého nelze ověřit autorství. Nebyl proveden žádný zápis – zkontrolujte stav v CMS."
-            )
+            raise Exception(f"Předchozí vytváření draftu bylo přerušeno před uložením ID. V CMS nyní existuje draft (ID {found_id}), u kterého nelze ověřit autorství. Nebyl proveden žádný zápis – zkontrolujte stav v CMS.")
 
         has_backup = isinstance(self._backup_recovery, dict)
         self.state = {"preserve_recovery": True, "post_uncertain": True}
-        next_step = (
-            "Zkontrolujte stav v CMS a poté zvolte 'Vrátit původní přenos' nebo 'Trvale zahodit'."
-            if has_backup
-            else "Zkontrolujte stav v CMS a záznam případně trvale zahoďte před zahájením nového přenosu."
-        )
-        raise Exception(
-            f"Předchozí vytváření draftu skončilo s neověřeným výsledkem. Slot draftu se v CMS nyní jeví volný, "
-            f"ale aplikace z bezpečnostních důvodů neopakuje POST automaticky. {next_step}"
-        )
+        next_step = ("Zkontrolujte stav v CMS a poté zvolte 'Vrátit původní přenos' nebo 'Trvale zahodit'." if has_backup else "Zkontrolujte stav v CMS a záznam případně trvale zahoďte před zahájením nového přenosu.")
+        raise Exception(f"Předchozí vytváření draftu skončilo s neověřeným výsledkem. Slot draftu se v CMS nyní jeví volný, ale aplikace z bezpečnostních důvodů neopakuje POST automaticky. {next_step}")
 
-    def _verify_completed_recovery_sections(
-        self,
-        draft_sections_by_id: dict[int, dict[str, Any]],
-        template_by_cat: dict[str, dict[str, Any]],
-    ) -> None:
+    def _verify_completed_recovery_sections( self, draft_sections_by_id: dict[int, dict[str, Any]], template_by_cat: dict[str, dict[str, Any]], ) -> None:
         rec_sec_map = self.state.get("section_map")
         if not isinstance(rec_sec_map, dict):
             raise Exception("Kritická chyba integrity: Mapa sekcí pro obnovu nebyla inicializována.")
@@ -450,27 +366,17 @@ class ApiTransferWorker(ApiValidationWorker):
 
             self._ensure_template_section_detail(done_name, template_by_cat.get(done_name))
             done_detail = self._make_request("GET", f"/admin/sections/{done_id}")
-            done_snap = self._validate_and_snapshot_section(
-                done_name, done_id, done_sec, done_detail, template_by_cat.get(done_name), etag=self._last_etag, mode="post_put"
-            )
+            done_snap = self._validate_and_snapshot_section(done_name, done_id, done_sec, done_detail, template_by_cat.get(done_name), etag=self._last_etag, mode="post_put")
             if [i["play_id"] for i in done_snap["items"]] != self.payload[done_name]:
                 self._raise_conflict(f"Konflikt v CMS: Detail již uložené sekce '{done_name}' (ID {done_id}) neodpovídá odeslaným filmům.")
             comp_snap = self.state["completed_snapshots"].get(str(done_id))
             if isinstance(comp_snap, dict):
-                if (
-                    not self._translations_equal(done_snap["names"], comp_snap.get("names"))
-                    or done_snap["landing_page"] != comp_snap.get("landing_page")
-                    or done_snap["meta"] != comp_snap.get("meta")
-                ):
-                    self._raise_conflict(
-                        f"Konflikt v CMS: Názvy nebo parametry již uložené sekce '{done_name}' (ID {done_id}) byly mezitím upraveny jiným editorem."
-                    )
+                if (not self._translations_equal(done_snap["names"], comp_snap.get("names")) or done_snap["landing_page"] != comp_snap.get("landing_page") or done_snap["meta"] != comp_snap.get("meta")):
+                    self._raise_conflict(f"Konflikt v CMS: Názvy nebo parametry již uložené sekce '{done_name}' (ID {done_id}) byly mezitím upraveny jiným editorem.")
                 if "custom_names_map" in comp_snap:
                     actual_cnames_map = {str(i["play_id"]): (i.get("custom_names") or []) for i in done_snap["items"]}
                     if not self._custom_names_maps_equal(actual_cnames_map, comp_snap["custom_names_map"]):
-                        self._raise_conflict(
-                            f"Konflikt v CMS: Vlastní popisky filmů již uložené sekce '{done_name}' (ID {done_id}) byly mezitím upraveny jiným editorem."
-                        )
+                        self._raise_conflict(f"Konflikt v CMS: Vlastní popisky filmů již uložené sekce '{done_name}' (ID {done_id}) byly mezitím upraveny jiným editorem.")
 
     def _setup_recovered_draft(self, country_id: int) -> tuple[dict[str, dict[str, Any]], dict[int, dict[str, Any]]]:
         homepages_data = self._make_request("GET", f"/admin/homepages?country={country_id}")
@@ -492,10 +398,7 @@ class ApiTransferWorker(ApiValidationWorker):
                     self._raise_keep_recovery("Kritická chyba integrity: Server vrátil duplicitní ID homepage v seznamu.")
                 seen_cids.add(cid)
 
-        matched_draft_in_cur = next(
-            (s["current"] for s in homepages_data if self.state.get("draft_id") is not None and s["current"].get("id") == self.state["draft_id"]),
-            None,
-        )
+        matched_draft_in_cur = next((s["current"] for s in homepages_data if self.state.get("draft_id") is not None and s["current"].get("id") == self.state["draft_id"]), None)
         if matched_draft_in_cur is not None:
             self._invalidate_draft_state()
             if self._describe_publication_state(matched_draft_in_cur) == "scheduled":
@@ -510,9 +413,7 @@ class ApiTransferWorker(ApiValidationWorker):
         current_obj = homepage_info["current"]
         if not self.state.get("post_in_flight") and homepage_info.get("draft") is None:
             known_draft_id = self.state.get("draft_id")
-            terminal_reason = self._confirm_missing_draft_terminal(
-                country_id, self.state.get("source_id"), known_draft_id
-            )
+            terminal_reason = self._confirm_missing_draft_terminal(country_id, self.state.get("source_id"), known_draft_id)
             if terminal_reason == "published":
                 self._invalidate_draft_state()
                 raise Exception("Přerušený draft již byl mezitím publikován nebo naplánován k publikaci. Nelze pokračovat.")
@@ -521,36 +422,21 @@ class ApiTransferWorker(ApiValidationWorker):
                 raise Exception("Přerušený draft byl pravděpodobně smazán nebo publikován.")
             self.state = {"preserve_recovery": True}
             if terminal_reason == "still_exists":
-                raise Exception(
-                    f"Rozpor stavu v CMS: Přehled homepages neuvádí aktivní draft, ale detail rozpracovaného draftu "
-                    f"(ID {known_draft_id}) na serveru stále existuje. Záznam obnovy zůstal zachován – zkontrolujte stav v CMS."
-                )
-            raise Exception(
-                f"V přehledu homepages chybí rozpracovaný draft (ID {known_draft_id}), "
-                f"ale jeho smazání se nepodařilo jednoznačně ověřit. Záznam obnovy zůstal zachován – zkontrolujte stav v CMS."
-            )
-        if ("country" in current_obj and current_obj.get("country") != country_id) or (
-            "date_published_from" in current_obj and not self._is_currently_published(current_obj)
-        ):
+                raise Exception(f"Rozpor stavu v CMS: Přehled homepages neuvádí aktivní draft, ale detail rozpracovaného draftu (ID {known_draft_id}) na serveru stále existuje. Záznam obnovy zůstal zachován – zkontrolujte stav v CMS.")
+            raise Exception(f"V přehledu homepages chybí rozpracovaný draft (ID {known_draft_id}), ale jeho smazání se nepodařilo jednoznačně ověřit. Záznam obnovy zůstal zachován – zkontrolujte stav v CMS.")
+        if ("country" in current_obj and current_obj.get("country") != country_id) or ("date_published_from" in current_obj and not self._is_currently_published(current_obj)):
             self._raise_keep_recovery("Kritická chyba integrity: Zdrojová produkční homepage není platně publikovaná pro danou zemi.")
 
         current_detail = self._make_request("GET", f"/admin/homepages/{self.state['source_id']}")
-        if (
-            not isinstance(current_detail, dict)
-            or current_detail.get("id") != self.state["source_id"]
-            or current_detail.get("country") != country_id
-            or not self._is_currently_published(current_detail)
-        ):
+        if (not isinstance(current_detail, dict) or current_detail.get("id") != self.state["source_id"] or current_detail.get("country") != country_id or not self._is_currently_published(current_detail)):
             self._raise_keep_recovery("Kritická chyba integrity: Detail zdrojové homepage neodpovídá zemi nebo není publikován.")
 
         template_by_cat = self._extract_template_sections(current_detail)
 
         if self.state.get("post_in_flight") and self.state.get("draft_id") is None:
             self._recover_in_flight_post(homepage_info)
-
         if not isinstance(homepage_info.get("draft"), dict) or homepage_info["draft"].get("id") != self.state["draft_id"]:
             self._raise_keep_recovery("Na serveru byl mezitím vytvořen jiný draft. Nelze pokračovat.")
-
         if not self._is_unpublished_draft(homepage_info["draft"]):
             if self._describe_publication_state(homepage_info["draft"]) in ("scheduled", "published"):
                 self._invalidate_draft_state()
@@ -559,12 +445,7 @@ class ApiTransferWorker(ApiValidationWorker):
             self._raise_unexpected_draft_pub_state(homepage_info["draft"], "Přerušený draft", ". Nelze pokračovat")
 
         draft_data = self._make_request("GET", f"/admin/homepages/{self.state['draft_id']}")
-        if (
-            not isinstance(draft_data, dict)
-            or draft_data.get("id") != self.state["draft_id"]
-            or draft_data.get("country") != country_id
-            or not (isinstance(draft_data.get("name"), str) and bool(draft_data["name"].strip()))
-        ):
+        if (not isinstance(draft_data, dict) or draft_data.get("id") != self.state["draft_id"] or draft_data.get("country") != country_id or not (isinstance(draft_data.get("name"), str) and bool(draft_data["name"].strip()))):
             self._raise_keep_recovery("Kritická chyba integrity: Přerušený draft patří k jiné zemi nebo má neplatnou identitu. Nelze pokračovat.")
         if draft_data.get("parent") != self.state["source_id"]:
             self._raise_keep_recovery("Kritická chyba integrity: Přerušený draft nepatří k původní živé homepage. Nelze pokračovat.")
@@ -611,11 +492,7 @@ class ApiTransferWorker(ApiValidationWorker):
             offset += limit
         return valid_ids
 
-    def _prepare_section_updates(
-        self,
-        draft_sections_by_id: dict[int, dict[str, Any]],
-        template_by_cat: dict[str, dict[str, Any]],
-    ) -> list[tuple[str, int, dict[str, Any]]]:
+    def _prepare_section_updates( self, draft_sections_by_id: dict[int, dict[str, Any]], template_by_cat: dict[str, dict[str, Any]], ) -> list[tuple[str, int, dict[str, Any]]]:
         section_map = self.state.get("section_map")
         if not isinstance(section_map, dict):
             raise Exception("Kritická chyba integrity: Mapa cílových sekcí není k dispozici.")
@@ -633,17 +510,13 @@ class ApiTransferWorker(ApiValidationWorker):
             section_detail = self._make_request("GET", f"/admin/sections/{section_id}")
             is_in_flight = section_id == self.state.get("in_flight_section")
             snap_mode = "in_flight" if is_in_flight else "pre_put"
-            snap = self._validate_and_snapshot_section(
-                cat_name, section_id, draft_sec, section_detail, t_sec, etag=self._last_etag, mode=snap_mode
-            )
+            snap = self._validate_and_snapshot_section(cat_name, section_id, draft_sec, section_detail, t_sec, etag=self._last_etag, mode=snap_mode)
             saved_snap = self.state["section_snapshots"].get(str(section_id))
             if isinstance(saved_snap, dict):
                 if is_in_flight and self._is_own_applied_put(cat_name, saved_snap, snap, t_sec):
                     # Kontrolní čtení potvrdilo, že přerušený PUT se na serveru již uložil - neodesílá se znovu
                     self.state["completed_sections"].append(section_id)
-                    self.state["completed_snapshots"][str(section_id)] = self._build_completed_snapshot(
-                        cat_name, snap, self.payload[cat_name], saved_snap.get("items", [])
-                    )
+                    self.state["completed_snapshots"][str(section_id)] = self._build_completed_snapshot(cat_name, snap, self.payload[cat_name], saved_snap.get("items", []))
                     self.state["in_flight_section"] = None
                     state_dirty = True
                     continue
@@ -653,9 +526,7 @@ class ApiTransferWorker(ApiValidationWorker):
                     state_dirty = True
             else:
                 if is_in_flight:
-                    self._raise_conflict(
-                        f"Kritická chyba integrity: Chybí původní snímek pro ověření přerušeného zápisu sekce '{cat_name}' (ID {section_id})."
-                    )
+                    self._raise_conflict(f"Kritická chyba integrity: Chybí původní snímek pro ověření přerušeného zápisu sekce '{cat_name}' (ID {section_id}).")
                 self.state["section_snapshots"][str(section_id)] = snap
                 state_dirty = True
             pending_sections.append((cat_name, section_id, snap))
@@ -669,44 +540,23 @@ class ApiTransferWorker(ApiValidationWorker):
             plays_list = self.payload[cat_name]
             for film_id in plays_list:
                 if film_id not in valid_ids:
-                    raise Exception(
-                        f"Validace selhala u sekce '{cat_name}': Film s ID {film_id} neexistuje, nebo do této kategorie žánrově nepatří. Zkontrolujte zdrojový Excel."
-                    )
+                    raise Exception(f"Validace selhala u sekce '{cat_name}': Film s ID {film_id} neexistuje, nebo do této kategorie žánrově nepatří. Zkontrolujte zdrojový Excel.")
 
-            custom_names_list = [
-                {"id": i["play_id"], "name": {"language": custom_name["language"], "value": custom_name["value"]}}
-                for i in snap["items"]
-                for custom_name in i["custom_names"]
-                if i["play_id"] in plays_list
-            ]
-            update_payload = {
-                "custom_names": custom_names_list,
-                "landing_page": snap["landing_page"],
-                "names": self._normalize_translations_list(snap["names"]),
-                "plays": list(plays_list),
-            }
+            custom_names_list = [{"id": i["play_id"], "name": {"language": custom_name["language"], "value": custom_name["value"]}} for i in snap["items"] for custom_name in i["custom_names"] if i["play_id"] in plays_list]
+            update_payload = {"custom_names": custom_names_list, "landing_page": snap["landing_page"], "names": self._normalize_translations_list(snap["names"]), "plays": list(plays_list)}
             prepared_updates.append((cat_name, section_id, update_payload))
         return prepared_updates
     
-    def _upload_single_section(
-        self,
-        country_id: int,
-        cat_name: str,
-        section_id: int,
-        update_payload: dict[str, Any],
-        template_by_cat: dict[str, dict[str, Any]],
-    ) -> None:
+    def _upload_single_section( self, country_id: int, cat_name: str, section_id: int, update_payload: dict[str, Any], template_by_cat: dict[str, dict[str, Any]], ) -> None:
         t_sec = template_by_cat.get(cat_name)
         cur_draft = self._verify_active_draft(country_id, expected_section_id=section_id)
         cur_by_id = self._sections_by_id(cur_draft)
         fresh_detail = self._make_request("GET", f"/admin/sections/{section_id}")
-        fresh_snap = self._validate_and_snapshot_section(
-            cat_name, section_id, cur_by_id[section_id], fresh_detail, t_sec, etag=self._last_etag, mode="pre_put"
-        )
+        fresh_snap = self._validate_and_snapshot_section(cat_name, section_id, cur_by_id[section_id], fresh_detail, t_sec, etag=self._last_etag, mode="pre_put")
         expected_snap = self.state["section_snapshots"][str(section_id)]
         self._assert_no_section_conflict(cat_name, section_id, expected_snap, fresh_snap, t_sec)
-
         self.state["in_flight_section"] = section_id
+        
         try:
             self._persist_state()
         except Exception:
@@ -724,6 +574,7 @@ class ApiTransferWorker(ApiValidationWorker):
             nonlocal retry_started, retry_check_uncertain
             retry_started = True
             retry_check_uncertain = False
+            
             try:
                 self._verify_before_put_retry(country_id, cn, sid, es, template_by_cat.get(cn))
             except UncertainRequestError:
@@ -755,18 +606,11 @@ class ApiTransferWorker(ApiValidationWorker):
             raise
 
         self.state["completed_sections"].append(section_id)
-        self.state["completed_snapshots"][str(section_id)] = self._build_completed_snapshot(
-            cat_name, expected_snap, update_payload["plays"], expected_snap.get("items", [])
-        )
+        self.state["completed_snapshots"][str(section_id)] = self._build_completed_snapshot(cat_name, expected_snap, update_payload["plays"], expected_snap.get("items", []))
         self.state["in_flight_section"] = None
         self._persist_state()
 
-    def _verify_uploaded_sections(
-        self,
-        country_id: int,
-        section_map: dict[str, int],
-        template_by_cat: dict[str, dict[str, Any]],
-    ) -> None:
+    def _verify_uploaded_sections( self, country_id: int, section_map: dict[str, int], template_by_cat: dict[str, dict[str, Any]], ) -> None:
         verify_draft = self._verify_active_draft(country_id)
         verify_by_id = self._sections_by_id(verify_draft)
 
@@ -786,16 +630,12 @@ class ApiTransferWorker(ApiValidationWorker):
                 self._raise_conflict(f"Ověření selhalo! Sekce '{cat_name}' (ID {mapped_id}) na serveru se neshoduje s odeslanými daty.")
 
             final_detail = self._make_request("GET", f"/admin/sections/{mapped_id}")
-            final_snap = self._validate_and_snapshot_section(
-                cat_name, mapped_id, actual_section, final_detail, template_by_cat.get(cat_name), etag=self._last_etag, mode="post_put"
-            )
+            final_snap = self._validate_and_snapshot_section(cat_name, mapped_id, actual_section, final_detail, template_by_cat.get(cat_name), etag=self._last_etag, mode="post_put")
             comp_snap = self.state["completed_snapshots"].get(str(mapped_id))
             if not isinstance(comp_snap, dict):
                 raise Exception(f"Kritická chyba integrity: Chybí kontrolní snímek dokončené sekce '{cat_name}' (ID {mapped_id}).")
-
             if actual_section.get("landing_page") is not comp_snap.get("landing_page") or final_snap["landing_page"] is not comp_snap.get("landing_page"):
                 self._raise_conflict(f"Ověření selhalo! U sekce '{cat_name}' (ID {mapped_id}) se po zápisu změnil parametr 'landing_page'.")
-
             if not self._translations_equal(final_snap["names"], comp_snap.get("names")):
                 self._raise_conflict(f"Ověření selhalo! U sekce '{cat_name}' (ID {mapped_id}) neodpovídají uložené jazykové překlady ('names').")
 
@@ -804,10 +644,7 @@ class ApiTransferWorker(ApiValidationWorker):
             if not self._custom_names_maps_equal(detail_cnames_map, expected_cnames_map):
                 self._raise_conflict(f"Ověření selhalo! U sekce '{cat_name}' (ID {mapped_id}) neodpovídají vlastní popisky zachovaných filmů ('custom_names').")
             if any("custom_names" in i for i in actual_items):
-                if not all(
-                    self._translations_to_lang_map(i.get("custom_names"), allow_empty=True) is not None
-                    for i in actual_items
-                ):
+                if not all(self._translations_to_lang_map(i.get("custom_names"), allow_empty=True) is not None for i in actual_items):
                     self._raise_conflict(f"Ověření selhalo! Přehled draftu vrátil neplatné 'custom_names' u sekce '{cat_name}' (ID {mapped_id}).")
                 draft_cnames_map = {str(i["play_id"]): i["custom_names"] for i in actual_items}
                 if not self._custom_names_maps_equal(draft_cnames_map, expected_cnames_map):
@@ -828,26 +665,20 @@ class ApiTransferWorker(ApiValidationWorker):
             if post_sec.get("landing_page") is not comp_snap.get("landing_page"):
                 self._raise_conflict(f"Ověření selhalo! Parametr 'landing_page' u sekce '{cat_name}' (ID {mapped_id}) se při závěrečné kontrole změnil.")
 
-    def _upload_and_verify_sections(
-        self,
-        country_id: int,
-        prepared_updates: list[tuple[str, int, dict[str, Any]]],
-        template_by_cat: dict[str, dict[str, Any]],
-    ) -> None:
+    def _upload_and_verify_sections( self, country_id: int, prepared_updates: list[tuple[str, int, dict[str, Any]]], template_by_cat: dict[str, dict[str, Any]], ) -> None:
         section_map = self.state.get("section_map")
         if not isinstance(section_map, dict):
             raise Exception("Kritická chyba integrity: Mapa cílových sekcí není k dispozici.")
 
         self.status_info.emit(f"Server: {self.api_url} | Země: {self.homepage.upper()} ({country_id}) | Zdroj ID: {self.state['source_id']} | Draft ID: {self.state['draft_id']} | Nepublikujte draft během přenosu!")
-
         total = len(self.payload)
         done = total - len(prepared_updates)
+        
         for number, (cat_name, section_id, update_payload) in enumerate(prepared_updates, start=done + 1):
             self.status_info.emit(f"Odesílám sekci {number} z {total}: {cat_name} | Draft ID: {self.state['draft_id']} | Nepublikujte draft během přenosu!")
             self._upload_single_section(country_id, cat_name, section_id, update_payload, template_by_cat)
 
         self.status_info.emit(f"Kontroluji odeslané sekce | Draft ID: {self.state['draft_id']} | Nepublikujte draft během přenosu!")
-
         self._verify_uploaded_sections(country_id, section_map, template_by_cat)
         self._verify_final_draft_state(country_id, section_map)
             
@@ -865,7 +696,6 @@ class ApiTransferWorker(ApiValidationWorker):
 
             prepared_updates = self._prepare_section_updates(draft_sections_by_id, template_by_cat)
             self._upload_and_verify_sections(country_id, prepared_updates, template_by_cat)
-
             self._clear_persisted_state()
             sections_summary = ", ".join(self.payload.keys())
             self.success.emit(f"Data pro zemi {self.homepage.upper()} byla úspěšně odeslána!\n\n" f"Draft ID: {self.state['draft_id']}\n" f"Sekce ({len(self.payload)}): {sections_summary}\n\n" f"Draft je připravený v CMS k ruční publikaci.")
@@ -875,12 +705,7 @@ class ApiTransferWorker(ApiValidationWorker):
             self.token_expired.emit(self.state)
         except Exception as e:
             log.exception("Přenos selhal, draft %s", self.state.get("draft_id"))
-            if (
-                (self.replaceable_owner is not None or self._backup_recovery is not None)
-                and not self.state.get("post_in_flight")
-                and self.state.get("draft_id") is None
-                and not self.state.get("restore_failed")
-            ):
+            if ((self.replaceable_owner is not None or self._backup_recovery is not None) and not self.state.get("post_in_flight") and self.state.get("draft_id") is None and not self.state.get("restore_failed")):
                 self.state["preserve_recovery"] = True
             self.error.emit(str(e), self.state)
         finally:

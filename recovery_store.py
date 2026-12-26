@@ -118,10 +118,7 @@ def select_confirmed_backup(state: Any) -> dict[str, Any]:
     if not isinstance(state, dict) or not is_valid_recovery_data(state):
         raise ValueError("Původní záznam obnovy má neplatný formát; nahrazení bylo zablokováno.")
     if has_nested_recovery_backup(state):
-        raise ValueError(
-            "Nelze zahájit další nový přenos, dokud není vyřešen předchozí neověřený pokus se zálohou rozpracovaného přenosu. "
-            "Nejprve zkontrolujte stav v CMS a zvolte 'Dokončit přenos' nebo 'Vrátit původní přenos'."
-        )
+        raise ValueError("Nelze zahájit další nový přenos, dokud není vyřešen předchozí neověřený pokus se zálohou rozpracovaného přenosu. Nejprve zkontrolujte stav v CMS a zvolte 'Dokončit přenos' nebo 'Vrátit původní přenos'.")
     clean_backup = clean_persisted_state(state)
     clean_backup.pop("previous_recovery", None)
     return clean_backup

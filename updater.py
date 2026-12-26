@@ -15,11 +15,7 @@ ALLOWED_DOWNLOAD_HOSTS = { "github.com", "objects.githubusercontent.com", "relea
 MAX_INSTALLER_BYTES = 500 * 1024 * 1024
 _VERIFIED_ASSET_HASHES: dict[str, str] = {}
 
-def is_allowed_installer_filename(
-    filename: str,
-    patterns: tuple[str, ...] | list[str] = EXPECTED_INSTALLER_NAMES,
-    exact_version: str | None = None,
-) -> bool:
+def is_allowed_installer_filename(filename: str, patterns: tuple[str, ...] | list[str] = EXPECTED_INSTALLER_NAMES, exact_version: str | None = None) -> bool:
     if not isinstance(filename, str) or not filename.strip():
         return False
     clean = filename.strip()
@@ -40,7 +36,6 @@ def is_allowed_installer_filename(
             return True
     return False
 
-
 def is_valid_github_asset_url(url: str, repo_owner: str = GITHUB_OWNER, repo_name: str = GITHUB_REPO) -> bool:
     if not isinstance(url, str) or not url.strip():
         return False
@@ -50,12 +45,7 @@ def is_valid_github_asset_url(url: str, repo_owner: str = GITHUB_OWNER, repo_nam
     expected_prefix = f"/{repo_owner}/{repo_name}/releases/download/"
     return parsed.hostname == "github.com" and parsed.path.startswith(expected_prefix) and parsed.path.lower().endswith(".exe")
 
-
-def verify_installer_signature(
-    file_path: str,
-    expected_publisher: str | None = None,
-    expected_thumbprint: str | None = None,
-) -> None:
+def verify_installer_signature(file_path: str, expected_publisher: str | None = None, expected_thumbprint: str | None = None) -> None:
     if not isinstance(file_path, str) or not file_path.strip() or not os.path.isfile(file_path):
         raise ValueError("Instalační soubor nebyl nalezen.")
     if not file_path.lower().endswith(".exe"):
@@ -72,7 +62,6 @@ def verify_installer_signature(
     # Pokud v config.py není vyplněný vydavatel ani otisk, ověření certifikátu se přeskočí
     if not publisher and not clean_expected_thumb:
         return
-
     if os.name != "nt":
         raise RuntimeError("Ověření digitálního podpisu Authenticode je podporováno pouze ve Windows.")
 
@@ -81,28 +70,10 @@ def verify_installer_signature(
     if not os.path.isfile(ps_exe):
         ps_exe = "powershell.exe"
 
-    ps_script = (
-        "$ErrorActionPreference = 'Stop'; "
-        "$sig = Get-AuthenticodeSignature -LiteralPath $env:FILMANA_INSTALLER_PATH; "
-        "$cert = $sig.SignerCertificate; "
-        "$simple = if ($cert) { $cert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) } else { '' }; "
-        "[pscustomobject]@{ "
-        "Status = [string]$sig.Status; "
-        "Subject = if ($cert) { [string]$cert.Subject } else { '' }; "
-        "SimpleName = [string]$simple; "
-        "Thumbprint = if ($cert) { [string]$cert.Thumbprint } else { '' } "
-        "} | ConvertTo-Json -Compress"
-    )
+    ps_script = ("$ErrorActionPreference = 'Stop'; $sig = Get-AuthenticodeSignature -LiteralPath $env:FILMANA_INSTALLER_PATH; $cert = $sig.SignerCertificate; $simple = if ($cert) { $cert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) } else { '' }; [pscustomobject]@{ Status = [string]$sig.Status; Subject = if ($cert) { [string]$cert.Subject } else { '' }; SimpleName = [string]$simple; Thumbprint = if ($cert) { [string]$cert.Thumbprint } else { '' } } | ConvertTo-Json -Compress")
     env = os.environ.copy()
     env["FILMANA_INSTALLER_PATH"] = os.path.abspath(file_path)
-    proc = subprocess.run(
-        [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        env=env,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    proc = subprocess.run([ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script], capture_output=True, text=True, timeout=20, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode != 0 or not proc.stdout.strip():
         raise ValueError("Nepodařilo se ověřit digitální podpis instalátoru.")
 
@@ -114,9 +85,9 @@ def verify_installer_signature(
     subject = str(sig_info.get("Subject") or "").strip()
     simple_name = str(sig_info.get("SimpleName") or "").strip()
     thumbprint = re.sub(r"[^0-9A-Fa-f]", "", str(sig_info.get("Thumbprint") or "")).upper()
+    
     if not subject or not thumbprint:
         raise ValueError("Podpisový certifikát instalátoru neobsahuje kompletní identitu vydavatele.")
-
     if publisher:
         if publisher.upper().startswith("CN="):
             publisher_matches = subject.casefold() == publisher.casefold()
@@ -125,7 +96,6 @@ def verify_installer_signature(
         if not publisher_matches:
             actual_label = simple_name or subject
             raise ValueError(f"Neshoda vydavatele instalátoru: očekáváno '{publisher}', podepsáno '{actual_label}'.")
-
     if clean_expected_thumb and thumbprint != clean_expected_thumb:
         raise ValueError("Otisk certifikátu instalátoru neodpovídá očekávanému podpisovému certifikátu.")
 
@@ -142,13 +112,7 @@ class UpdateCheckerWorker(QThread):
     update_available = Signal(str, str, str)
     error_signal = Signal(str)
 
-    def __init__(
-        self,
-        current_version: str,
-        repo_owner: str,
-        repo_name: str,
-        expected_installer_names: tuple[str, ...] | list[str] = EXPECTED_INSTALLER_NAMES,
-    ):
+    def __init__(self, current_version: str, repo_owner: str, repo_name: str, expected_installer_names: tuple[str, ...] | list[str] = EXPECTED_INSTALLER_NAMES):
         super().__init__()
         self.current_version = current_version
         self.repo_owner = repo_owner
@@ -191,12 +155,7 @@ class UpdateCheckerWorker(QThread):
             if not isinstance(assets, list):
                 return
 
-            matched_assets = [
-                asset
-                for asset in assets
-                if isinstance(asset, dict)
-                and is_allowed_installer_filename(asset.get("name", ""), self.expected_installer_names, exact_version=latest_version)
-            ]
+            matched_assets = [asset for asset in assets if isinstance(asset, dict) and is_allowed_installer_filename(asset.get("name", ""), self.expected_installer_names, exact_version=latest_version)]
             if not matched_assets:
                 return
             if len(matched_assets) > 1:
@@ -220,33 +179,19 @@ class UpdateCheckerWorker(QThread):
             else:
                 _VERIFIED_ASSET_HASHES.pop(download_url, None)
 
-            self.update_available.emit(
-                latest_version,
-                download_url,
-                f"Je dostupná nová verze ({latest_version}). Chcete ji nainstalovat?",
-            )
+            self.update_available.emit(latest_version, download_url, f"Je dostupná nová verze ({latest_version}). Chcete ji nainstalovat?")
         except Exception as e:
             self.error_signal.emit(f"Chyba při kontrole aktualizace: {str(e)}")
-
 
 class UpdateDownloadWorker(QThread):
     progress_signal = Signal(int)
     finished_signal = Signal(str)
     error_signal = Signal(str)
 
-    def __init__(
-        self,
-        download_url: str,
-        expected_sha256: str | None = None,
-        expected_publisher: str = EXPECTED_PUBLISHER,
-        expected_thumbprint: str = EXPECTED_SIGNER_THUMBPRINT,
-        expected_installer_names: tuple[str, ...] | list[str] = EXPECTED_INSTALLER_NAMES,
-    ):
+    def __init__(self, download_url: str, expected_sha256: str | None = None, expected_publisher: str = EXPECTED_PUBLISHER, expected_thumbprint: str = EXPECTED_SIGNER_THUMBPRINT, expected_installer_names: tuple[str, ...] | list[str] = EXPECTED_INSTALLER_NAMES):
         super().__init__()
         self.download_url = (download_url or "").strip()
-        self.expected_sha256 = (
-            _VERIFIED_ASSET_HASHES.get(self.download_url, "") if expected_sha256 is None else expected_sha256.strip().lower()
-        )
+        self.expected_sha256 = (_VERIFIED_ASSET_HASHES.get(self.download_url, "") if expected_sha256 is None else expected_sha256.strip().lower())
         self.expected_publisher = expected_publisher
         self.expected_thumbprint = expected_thumbprint
         self.expected_installer_names = tuple(expected_installer_names)

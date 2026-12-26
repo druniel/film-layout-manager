@@ -73,11 +73,7 @@ class CMSDialog(QDialog):
         elif isinstance(initial_api_url, str) and initial_api_url.strip():
             prefill_url = normalize_url(initial_api_url)
             self.api_url.setText(prefill_url)
-            if (
-                not clear_token
-                and self.saved_credentials
-                and normalize_url(self.saved_credentials.get("api_url", "")) == prefill_url
-            ):
+            if (not clear_token and self.saved_credentials and normalize_url(self.saved_credentials.get("api_url", "")) == prefill_url):
                 self.input_token.setText(self.saved_credentials.get("token", ""))
             else:
                 self.input_token.setFocus()
@@ -146,15 +142,10 @@ class HomepageSelectDialog(QDialog):
         self.setWindowTitle(f"Výběr zdrojové homepage ({region.upper()})")
         self.setMinimumWidth(540)
         raw_opts = list(options) if isinstance(options, list) else []
-
         layout = QVBoxLayout(self)
-        lbl_intro = QLabel(
-            f"V CMS bylo pro zemi {region.upper()} nalezeno více homepages ({len(raw_opts)}).\n"
-            f"Vyberte publikovanou homepage, ze které se má vytvořit nový draft:"
-        )
+        lbl_intro = QLabel(f"V CMS bylo pro zemi {region.upper()} nalezeno více homepages ({len(raw_opts)}).\n Vyberte publikovanou homepage, ze které se má vytvořit nový draft:")
         lbl_intro.setWordWrap(True)
         layout.addWidget(lbl_intro)
-
         self.list_widget = QListWidget(self)
         self.list_widget.setMinimumHeight(180)
         pub_free = [o for o in raw_opts if o.get("selectable") and o.get("draft_id") is None]
@@ -163,8 +154,8 @@ class HomepageSelectDialog(QDialog):
         pub_free.sort(key=lambda o: (_parse_iso_sort_ts(o.get("date_published_from")), int(o.get("id") or 0)), reverse=True)
         pub_busy.sort(key=lambda o: (_parse_iso_sort_ts(o.get("date_published_from")), int(o.get("id") or 0)), reverse=True)
         sorted_opts = pub_free + pub_busy + unpub # U publikovaných řadíme od nejnověji publikované shora
-
         first_selectable_row: int | None = None
+        
         for idx, opt in enumerate(sorted_opts):
             hp_id = opt.get("id")
             hp_name = str(opt.get("name") or f"Homepage {hp_id}")
@@ -190,7 +181,6 @@ class HomepageSelectDialog(QDialog):
             self.list_widget.addItem(item)
 
         layout.addWidget(self.list_widget)
-
         btn_row = QHBoxLayout()
         self.btn_confirm = QPushButton("Použít vybranou homepage", self)
         self.btn_cancel = QPushButton("Zrušit", self)
@@ -199,7 +189,6 @@ class HomepageSelectDialog(QDialog):
         btn_row.addWidget(self.btn_confirm)
         btn_row.addWidget(self.btn_cancel)
         layout.addLayout(btn_row)
-
         self.list_widget.currentItemChanged.connect(self._update_confirm_enabled)
         self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
         self.btn_confirm.clicked.connect(self._confirm_selection)
@@ -230,7 +219,7 @@ class HomepageSelectDialog(QDialog):
     def selected_homepage_id(self) -> int | None:
         return self._selected_id
     
-def _fit_message_box_buttons(msg_box: QMessageBox) -> None:
+def fit_message_box_buttons(msg_box: QMessageBox) -> None:
     msg_box.ensurePolished()
     buttons = msg_box.buttons()
     total_w = 0
@@ -265,12 +254,12 @@ def _extract_recovery_summary(state: dict, fallback_region: str = "") -> _Recove
         prev_note = ( f"\n\nZálohovaný předchozí přenos:\n" f"Server: {p_url} | Země: {p_reg} | Draft ID: {p_draft} " f"(zdroj ID: {p_src}, sekce {p_done}/{len(p_secs)}: {', '.join(p_secs) if p_secs else '-'})")
     return {"region_upper": region_code.upper(), "country_id": dt.COUNTRY_IDS.get(region_code, 202), "api_url": api_url, "locked_url": normalize_url(api_url), "source_id": str(state.get("source_id", "-")), "draft_label": str(raw_draft) if raw_draft else "nepotvrzeno (přerušeno při vytváření)", "sec_names": sec_names, "secs_str": ", ".join(sec_names) if sec_names else "-", "total_cnt": len(sec_names), "done_cnt": len(done_list) if isinstance(done_list, list) else 0, "prev_note": prev_note}
 
-def _format_discard_confirmation_text(state: dict, info: _RecoverySummary) -> str:
+def format_discard_confirmation_text(state: dict, info: _RecoverySummary) -> str:
     prev_rec = state.get("previous_recovery")
     if isinstance(prev_rec, dict):
         p_info = _extract_recovery_summary(prev_rec)
-        return ( f"Opravdu chcete trvale smazat oba lokální záznamy o přerušených přenosech?\n\n" f"1) Neověřený pokus: Země {info['region_upper']} | Server: {info['api_url']} | " f"Zdrojová homepage ID: {info['source_id']} | Draft ID: {info['draft_label']}\n" f"2) Zálohovaný přenos: Země {p_info['region_upper']} | Server: {p_info['api_url']} | " f"Zdrojová homepage ID: {p_info['source_id']} | Draft ID: {p_info['draft_label']}\n\n" f"V CMS mohly zůstat rozpracované drafty (automaticky se nemažou).")
-    return ( f"Opravdu chcete trvale smazat lokální záznam o přerušeném přenosu?\n\n" f"Země: {info['region_upper']} | Server: {info['api_url']} | " f"Zdrojová homepage ID: {info['source_id']} | Draft ID: {info['draft_label']}\n\n" f"V CMS mohl zůstat rozpracovaný draft.")
+        return (f"Opravdu chcete trvale smazat oba lokální záznamy o přerušených přenosech?\n\n 1) Neověřený pokus: Země {info['region_upper']} | Server: {info['api_url']} | Zdrojová homepage ID: {info['source_id']} | Draft ID: {info['draft_label']}\n 2) Zálohovaný přenos: Země {p_info['region_upper']} | Server: {p_info['api_url']} | Zdrojová homepage ID: {p_info['source_id']} | Draft ID: {p_info['draft_label']}\n\n V CMS mohly zůstat rozpracované drafty (automaticky se nemažou).")
+    return (f"Opravdu chcete trvale smazat lokální záznam o přerušeném přenosu?\n\n Země: {info['region_upper']} | Server: {info['api_url']} | Zdrojová homepage ID: {info['source_id']} | Draft ID: {info['draft_label']}\n\n V CMS mohl zůstat rozpracovaný draft.")
 
 def _format_iso_short(raw_ts: str | None) -> str:
     if not isinstance(raw_ts, str) or not raw_ts.strip():

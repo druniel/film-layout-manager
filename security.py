@@ -8,10 +8,7 @@ APP_DIR = Path(os.environ.get('LOCALAPPDATA', Path.home())) / "Filmana"
 AUTH_FILE = APP_DIR / ".filmana_auth"
 
 class DATA_BLOB(ctypes.Structure):
-    _fields_ = [
-        ("cbData", wintypes.DWORD),
-        ("pbData", ctypes.POINTER(ctypes.c_byte))
-    ]
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
 
 crypt32 = ctypes.windll.crypt32
 kernel32 = ctypes.windll.kernel32

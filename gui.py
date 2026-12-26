@@ -17,7 +17,7 @@ from workers import LoaderWorker, BuilderWorker
 from models import FilmTableModel, strip_accents
 from config import CURRENT_APP_VERSION, GITHUB_OWNER, GITHUB_REPO
 from updater import UpdateCheckerWorker, UpdateDownloadWorker, InstallerVerifyWorker
-from dialogs import CMSDialog, HomepageSelectDialog, _RecoverySummary, _extract_recovery_summary, _fit_message_box_buttons, _format_discard_confirmation_text
+from dialogs import CMSDialog, HomepageSelectDialog, _RecoverySummary, _extract_recovery_summary, fit_message_box_buttons, format_discard_confirmation_text
 from recovery_store import clean_persisted_state, save_recovery_file_atomic, is_valid_recovery_data, is_same_recovery_owner, extract_recovery_owner, has_nested_recovery_backup
 
 def _find_regional_replacement(raw_title: str, new_region: str, films_by_title: dict[str, dt.Film]) -> dt.Film | None:
@@ -118,9 +118,9 @@ class MainWindow(QMainWindow):
         header.geometriesChanged.connect(self._sync_checkbox_positions)
         self.ui.tableView.horizontalScrollBar().valueChanged.connect(self._sync_checkbox_positions)
         self.ui.tableView.horizontalScrollBar().rangeChanged.connect(self._sync_checkbox_positions)
-        
         raw_targets = (self._cb_container, self.ui.tableView.viewport(), header, header.viewport())
         self._checkbox_sync_targets = tuple(w for w in raw_targets if w is not None)
+        
         for watched_w in self._checkbox_sync_targets:
             watched_w.installEventFilter(self)
                 
@@ -261,8 +261,8 @@ class MainWindow(QMainWindow):
         if self._has_active_recovery() and isinstance(self.recovery_state, dict):
             info = _extract_recovery_summary(self.recovery_state)
             has_prev_backup = has_nested_recovery_backup(self.recovery_state)
-            prompt_tail = ( "Další nový přenos nelze zahájit, dokud není vyřešen tento neověřený pokus se zálohou. " "Chcete zkontrolovat/dokončit přenos, vrátit původní přenos, nebo oba záznamy trvale zahodit?" if has_prev_backup else "Chcete dokončit tento přenos, nebo zahájit nový přenos?" )
-            text = f"Existuje nedokončený přenos:\n\n" f"Server: {info['api_url']}\n" f"Země: {info['region_upper']}\n" f"Sekce ({info['total_cnt']}): {info['secs_str']}\n" f"Zdrojová homepage ID: {info['source_id']}\n" f"Draft ID: {info['draft_label']}\n" f"Hotových sekcí: {info['done_cnt']} / {info['total_cnt']}{info['prev_note']}\n\n" f"{prompt_tail}"
+            prompt_tail = ("Další nový přenos nelze zahájit, dokud není vyřešen tento neověřený pokus se zálohou. Chcete zkontrolovat/dokončit přenos, vrátit původní přenos, nebo oba záznamy trvale zahodit?" if has_prev_backup else "Chcete dokončit tento přenos, nebo zahájit nový přenos?")
+            text = f"Existuje nedokončený přenos:\n\n Server: {info['api_url']}\n Země: {info['region_upper']}\n Sekce ({info['total_cnt']}): {info['secs_str']}\n Zdrojová homepage ID: {info['source_id']}\n Draft ID: {info['draft_label']}\n Hotových sekcí: {info['done_cnt']} / {info['total_cnt']}{info['prev_note']}\n\n {prompt_tail}"
             choice = self._ask_recovery_action("Rozpracovaný přenos", text, "Zrušit", offer_new=True)
             if choice == "restore_prev":
                 self._confirm_and_restore_previous_recovery(info)
@@ -284,7 +284,6 @@ class MainWindow(QMainWindow):
                 replace_previous_recovery = True
             else:
                 return
-
         if not self.current_layout:
             QMessageBox.warning(self, "Chyba", "Nejprve musíte vygenerovat rozvržení.")
             return
@@ -574,19 +573,8 @@ class MainWindow(QMainWindow):
                     else:
                         QMessageBox.warning(self, "Token vypršel", "Access token vypršel, zadejte nový.")
                         if context:
-                            ctx_url = (
-                                normalize_url(context["api_url"])
-                                if isinstance(context, dict) and isinstance(context.get("api_url"), str) and context["api_url"].strip()
-                                else retry_url
-                            )
-                            self._start_cms_upload(
-                                context.get("homepage") or self.current_region,
-                                context.get("payload"),
-                                clear_token=True,
-                                resume=bool(context.get("draft_id") or context.get("post_in_flight")),
-                                replace_previous_recovery=replace_prev,
-                                initial_api_url=ctx_url,
-                            )
+                            ctx_url = (normalize_url(context["api_url"]) if isinstance(context, dict) and isinstance(context.get("api_url"), str) and context["api_url"].strip() else retry_url)
+                            self._start_cms_upload(context.get("homepage") or self.current_region, context.get("payload"), clear_token=True, resume=bool(context.get("draft_id") or context.get("post_in_flight")), replace_previous_recovery=replace_prev, initial_api_url=ctx_url)
                 elif self._pending_resume_prompt is not None:
                     prompt_msg, prompt_owner = self._pending_resume_prompt
                     self._pending_resume_prompt = None
@@ -663,11 +651,7 @@ class MainWindow(QMainWindow):
     def _on_token_expired(self, state):
         self.statusBar().clearMessage()
         self.current_token = None
-        raw_attempted_url = (
-            state["api_url"]
-            if isinstance(state, dict) and isinstance(state.get("api_url"), str) and state["api_url"].strip()
-            else (getattr(self.worker, "api_url", None) or self.current_api_url)
-        )
+        raw_attempted_url = (state["api_url"] if isinstance(state, dict) and isinstance(state.get("api_url"), str) and state["api_url"].strip() else (getattr(self.worker, "api_url", None) or self.current_api_url))
         attempted_url = normalize_url(raw_attempted_url) if isinstance(raw_attempted_url, str) and raw_attempted_url.strip() else None
         if attempted_url:
             saved = load_credentials()
@@ -898,7 +882,7 @@ class MainWindow(QMainWindow):
         btn_cancel = msg_box.addButton(cancel_label, QMessageBox.ButtonRole.RejectRole)
         msg_box.setDefaultButton(btn_resume)
         msg_box.setEscapeButton(btn_cancel)
-        _fit_message_box_buttons(msg_box)
+        fit_message_box_buttons(msg_box)
         try:
             msg_box.exec()
             clicked = msg_box.clickedButton()
@@ -913,7 +897,7 @@ class MainWindow(QMainWindow):
     def _confirm_and_discard_recovery(self, info: _RecoverySummary) -> bool:
         if not isinstance(self.recovery_state, dict):
             return False
-        confirm = QMessageBox.question(self, "Potvrdit zahození obnovy", _format_discard_confirmation_text(self.recovery_state, info), QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        confirm = QMessageBox.question(self, "Potvrdit zahození obnovy", format_discard_confirmation_text(self.recovery_state, info), QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         if confirm != QMessageBox.StandardButton.Yes:
             return False
         if self._clear_recovery_state(expected_owner=self.recovery_state, manual_discard=True):
@@ -1008,22 +992,12 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
         self.current_api_url, self.current_token = api_url, token
-
         self.statusBar().showMessage(f"Připojuji se k API: {self.current_api_url} ({region.upper()}) a odesílám {len(payload)} sekcí...", 0)
         self.set_ui_busy(True)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         from api_transfer import ApiTransferWorker
         replaceable_owner = (copy.deepcopy(self.recovery_state) if (replace_previous_recovery and not resume and self._has_active_recovery() and isinstance(self.recovery_state, dict)) else None)
-        self.worker = ApiTransferWorker(
-            self.current_api_url,
-            self.current_token,
-            region,
-            payload,
-            active_recovery,
-            recovery_file=self.recovery_file,
-            replaceable_owner=replaceable_owner,
-            allow_homepage_prompt=True,
-        )
+        self.worker = ApiTransferWorker(self.current_api_url, self.current_token, region, payload, active_recovery, recovery_file=self.recovery_file, replaceable_owner=replaceable_owner, allow_homepage_prompt=True)
         self._active_upload_owner = extract_recovery_owner(active_recovery if active_recovery else self.worker.state)
         self.worker.status_info.connect(self._on_worker_status)
         self.worker.state_persisted.connect(self._on_worker_state_persisted)
@@ -1045,11 +1019,7 @@ class MainWindow(QMainWindow):
             return
         selected_id: int | None = None
         QApplication.restoreOverrideCursor()
-        dialog = HomepageSelectDialog(
-            self,
-            region=str(getattr(target_worker, "homepage", self.current_region)),
-            options=options,
-        )
+        dialog = HomepageSelectDialog(self, region=str(getattr(target_worker, "homepage", self.current_region)), options=options)
         try:
             if dialog.exec():
                 selected_id = dialog.selected_homepage_id()
@@ -1079,12 +1049,12 @@ class MainWindow(QMainWindow):
             if q_move_err is None:
                 location_note = f"Soubor NEBYL smazán – byl přesunut do zálohy:\n{q_path}"
             else:
-                location_note = ( f"Soubor NEBYL smazán, ale přesun do zálohy se nezdařil ({q_move_err}).\n" f"Zůstal ponechán na původní cestě:\n{q_path}")
-            QMessageBox.warning(self,"Neplatný nebo starší soubor obnovy", f"Byl nalezen záznam o přerušeném přenosu, u kterého nelze bezpečně pokračovat automaticky.\n" f"Příčina: {q_reason}.\n\n" f"{location_note}" f"{details}\n\n" f"Zkontrolujte prosím stav rozpracovaného draftu ručně přímo v CMS.")
+                location_note = (f"Soubor NEBYL smazán, ale přesun do zálohy se nezdařil ({q_move_err}).\n Zůstal ponechán na původní cestě:\n{q_path}")
+            QMessageBox.warning(self,"Neplatný nebo starší soubor obnovy", f"Byl nalezen záznam o přerušeném přenosu, u kterého nelze bezpečně pokračovat automaticky.\n Příčina: {q_reason}.\n\n" f"{location_note}" f"{details}\n\n" f"Zkontrolujte prosím stav rozpracovaného draftu ručně přímo v CMS.")
 
         if self._has_active_recovery() and isinstance(self.recovery_state, dict):
             info = _extract_recovery_summary(self.recovery_state)
-            text = f"Byl nalezen přerušený přenos do CMS:\n\n" f"Server: {info['api_url']}\n" f"Země: {info['region_upper']}\n" f"Sekce: {info['secs_str']}\n" f"Zdrojová homepage ID: {info['source_id']}\n" f"Draft ID: {info['draft_label']}{info['prev_note']}\n\n" f"Chcete přenos dokončit nyní, odložit jej na později, nebo záznam o obnově trvale zahodit?"
+            text = f"Byl nalezen přerušený přenos do CMS:\n\n Server: {info['api_url']}\n Země: {info['region_upper']}\n Sekce: {info['secs_str']}\n Zdrojová homepage ID: {info['source_id']}\n Draft ID: {info['draft_label']}{info['prev_note']}\n\n Chcete přenos dokončit nyní, odložit jej na později, nebo záznam o obnově trvale zahodit?"
             choice = self._ask_recovery_action("Dokončení přenosu", text, "Odložit na později")
             if choice == "restore_prev":
                 self._confirm_and_restore_previous_recovery(info)
