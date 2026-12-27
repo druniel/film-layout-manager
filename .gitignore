@@ -5,7 +5,9 @@ data/
 test/
 test_api/
 dist/
+tools/
 *.pfx
 *p12
 *.log
 recovery_state*.json
+.vscode/

@@ -1,19 +1,7 @@
-altgraph==0.17.5
-certifi==2026.11.20
-charset-normalizer==3.5.3
-darkdetect==0.8.0
-et_xmlfile==2.0.0
-idna==3.21
+-c tools/versions.txt
 networkx==3.7
 openpyxl==3.1.5
 packaging==26.4
-pefile==2024.8.26
-pyinstaller==6.22.3
-pyinstaller-hooks-contrib==2026.11
 PyQtDarkTheme-fork==2.3.6
-PySide6_Essentials==6.12.1
-pywin32-ctypes==0.2.3
+PySide6-Essentials==6.12.1
 requests==2.34.2
-setuptools==84.2.1
-shiboken6==6.12.1
-urllib3==2.8.0
