@@ -258,6 +258,8 @@ class ApiHttpWorker(QThread):
                         err_cause = err_body["cause"].strip()
                 except ValueError:
                     pass
+                log.warning("%s %s -> %s, cause=%s, odpověď: %r", method, endpoint, status, err_cause, e.response.text[:500])
+                cause_note = f", {err_cause}" if err_cause else ""
                 if status == 401:
                     raise TokenExpiredError()
                 elif status == 403:
@@ -272,7 +274,7 @@ class ApiHttpWorker(QThread):
                     raise self._build_deterministic_http_error("Konflikt v CMS (404): Cílová sekce byla v průběhu přenosu z draftu odstraněna.", status, err_cause)
                 elif status in (409, 412):
                     self.state["conflict_detected"] = True
-                    raise self._build_deterministic_http_error(f"Konflikt souběžné úpravy v CMS ({status}): {e.response.text}", status, err_cause)
+                    raise self._build_deterministic_http_error(f"Konflikt souběžné úpravy v CMS ({status}{cause_note}).", status, err_cause)
                 elif status == 429:
                     if retry and attempt < max_retries - 1:
                         try:
@@ -288,7 +290,7 @@ class ApiHttpWorker(QThread):
                 elif status >= 500:
                     last_error = e
                 else:
-                    raise self._build_deterministic_http_error(f"Chyba API ({status}): {e.response.text}", status, err_cause)
+                    raise self._build_deterministic_http_error(f"Chyba API ({status}{cause_note}): Server požadavek odmítl. Podrobnosti jsou v logu.", status, err_cause)
             except RequestException as e:
                 log.warning("%s %s: %s", method, endpoint, e)
                 last_error = e
