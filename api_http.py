@@ -1,4 +1,5 @@
 import json
+import re
 import time
 import copy
 import uuid
@@ -17,6 +18,27 @@ from app_log import log
 from utils import normalize_url
 from recovery_store import clean_persisted_state, save_recovery_file_atomic, is_same_recovery_owner, is_valid_recovery_data, has_nested_recovery_backup, select_confirmed_backup
 from api_exceptions import TokenExpiredError, UncertainRequestError, DeterministicHttpError, _PutAlreadyApplied
+
+# Kódy používané pro homepage a sekce. Neznámá odpověď zůstane jen pod HTTP statusem.
+_CMS_CAUSES = frozenset({"UNKNOWN", "INTERNAL_ERROR", "UNAUTHORIZED", "VALIDATION", "NOT_ENOUGH_PERMISSIONS", "NOT_IMPLEMENTED", "CONFLICT", "STATE_INVALID", "UNSUPPORTED_CONTENT_TYPE", "HOMEPAGE_DOES_NOT_EXIST", "HOMEPAGE_HAS_ALREADY_DRAFT", "HOMEPAGE_IS_DRAFT", "HOMEPAGE_INVALID_PUBLICATION", "SECTION_DOES_NOT_EXIST", "SECTION_IMMUTABLE", "SECTION_CONTENT_MISMATCH", "COUNTRY_DOES_NOT_EXIST", "COUNTRY_NOT_ALLOWED", "GENRE_DOES_NOT_EXIST", "PLAY_DOES_NOT_EXIST", "NO_TRANSLATIONS_PROVIDED", "LENGTH_OUT_OF_BOUNDS", "INVALID_INTERVAL"})
+_TRACE_ID = re.compile(r"[0-9a-fA-F]{16,32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def _error_metadata(response: requests.Response, token: str) -> tuple[str | None, str | None]: #Z chybové odpovědi čte jen známý kód a běžný formát ID pro dohledání v CMS.
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        return None, None
+    if not isinstance(body, dict):
+        return None, None
+    cause = body.get("cause")
+    cause = cause.strip() if isinstance(cause, str) else None
+    if cause not in _CMS_CAUSES:
+        cause = None
+    trace = body.get("traceId")
+    if not isinstance(trace, str) or not _TRACE_ID.fullmatch(trace) or (token and token in trace):
+        trace = None
+    return cause, trace
 
 class TransferCancelledError(Exception):
     pass
@@ -243,67 +265,75 @@ class ApiHttpWorker(QThread):
             try:
                 requester = self._session if self._session is not None else requests
                 response = requester.request(method, url, timeout = req_timeout, **kwargs)
-                log.info("%s %s -> %s", method, endpoint, response.status_code)
                 response.raise_for_status()
+                log.info("%s %s -> %s", method, endpoint, response.status_code)
                 self._last_etag = response.headers.get("ETag")
                 return response.json()
             except HTTPError as e:
                 if e.response is None:
-                    raise UncertainRequestError(f"Chyba komunikace (bez odpovědi serveru): {e}")
+                    raise UncertainRequestError("Chyba komunikace s API: chybí odpověď serveru.") from None
+
                 status = e.response.status_code
-                err_cause: str | None = None
-                try:
-                    err_body = e.response.json()
-                    if isinstance(err_body, dict) and isinstance(err_body.get("cause"), str):
-                        err_cause = err_body["cause"].strip()
-                except ValueError:
-                    pass
-                log.warning("%s %s -> %s, cause=%s, odpověď: %r", method, endpoint, status, err_cause, e.response.text[:500])
+                err_cause, trace_id = _error_metadata(e.response, self.token)
+                log.warning("%s %s -> %s, cause=%s, traceId=%s", method, endpoint, status, err_cause or "-", trace_id or "-")
                 cause_note = f", {err_cause}" if err_cause else ""
+
                 if status == 401:
-                    raise TokenExpiredError()
+                    raise TokenExpiredError() from None
                 elif status == 403:
                     if err_cause == "SECTION_DOES_NOT_EXIST" and "/admin/sections/" in endpoint:
                         self.state["conflict_detected"] = True
-                        raise self._build_deterministic_http_error("Konflikt v CMS (SECTION_DOES_NOT_EXIST): Cílová sekce v draftu neexistuje nebo byla odstraněna.", status, err_cause)
-                    raise self._build_deterministic_http_error("Chyba oprávnění: Nemáte přístup k této akci.", status, err_cause)
+                        raise self._build_deterministic_http_error("Konflikt v CMS (SECTION_DOES_NOT_EXIST): Cílová sekce v draftu neexistuje nebo byla odstraněna.", status, err_cause) from None
+                    raise self._build_deterministic_http_error("Chyba oprávnění: Nemáte přístup k této akci.", status, err_cause) from None
                 elif status == 404 and "/admin/sections/" in endpoint:
                     if err_cause == "SECTION_IMMUTABLE":
-                        raise self._build_deterministic_http_error("Sekci nelze upravit (SECTION_IMMUTABLE): Obsah této sekce se v CMS generuje automaticky.", status, err_cause)
+                        raise self._build_deterministic_http_error("Sekci nelze upravit (SECTION_IMMUTABLE): Obsah této sekce se v CMS generuje automaticky.", status, err_cause) from None
                     self.state["conflict_detected"] = True
-                    raise self._build_deterministic_http_error("Konflikt v CMS (404): Cílová sekce byla v průběhu přenosu z draftu odstraněna.", status, err_cause)
+                    raise self._build_deterministic_http_error("Konflikt v CMS (404): Cílová sekce byla v průběhu přenosu z draftu odstraněna.", status, err_cause) from None
                 elif status in (409, 412):
                     self.state["conflict_detected"] = True
-                    raise self._build_deterministic_http_error(f"Konflikt souběžné úpravy v CMS ({status}{cause_note}).", status, err_cause)
+                    raise self._build_deterministic_http_error(f"Konflikt souběžné úpravy v CMS ({status}{cause_note}).", status, err_cause) from None
                 elif status == 429:
                     if retry and attempt < max_retries - 1:
                         try:
                             retry_time = int(e.response.headers.get("Retry-After", 5))
                         except (ValueError, TypeError):
                             retry_time = 5
+
                         retry_time = min(max(retry_time, 1), 30)
-                        last_error = e
                         time.sleep(retry_time)
                         continue
                     else:
-                        raise self._build_deterministic_http_error("Chyba API (429): Server je přetížen, zkuste to prosím později.", status, err_cause)
+                        raise self._build_deterministic_http_error("Chyba API (429): Server je přetížen, zkuste to prosím později.", status, err_cause) from None
                 elif status >= 500:
-                    last_error = e
+                    last_error = f"HTTP {status}{cause_note}"
                 else:
-                    raise self._build_deterministic_http_error(f"Chyba API ({status}{cause_note}): Server požadavek odmítl. Podrobnosti jsou v logu.", status, err_cause)
+                    raise self._build_deterministic_http_error(f"Chyba API ({status}{cause_note}): Server požadavek odmítl.", status, err_cause) from None
             except RequestException as e:
-                log.warning("%s %s: %s", method, endpoint, e)
-                last_error = e
+                log.warning("%s %s: %s", method, endpoint, type(e).__name__)
+
+                if isinstance(e, requests.exceptions.InvalidHeader):
+                    last_error = "Neplatná hlavička požadavku. Zkontrolujte vložený access token."
+                elif isinstance(e, requests.exceptions.Timeout):
+                    last_error = "Vypršel časový limit požadavku."
+                elif isinstance(e, requests.exceptions.SSLError):
+                    last_error = "Nepodařilo se ověřit zabezpečené spojení."
+                elif isinstance(e, requests.exceptions.ConnectionError):
+                    last_error = "Nepodařilo se spojit se serverem."
+                elif isinstance(e, requests.exceptions.JSONDecodeError):
+                    last_error = "Server vrátil neplatnou odpověď."
+                else:
+                    last_error = "Chyba při komunikaci se serverem."
+
                 transport_failed = True
-            except ValueError as e:
-                last_error = e
-                    
+            except ValueError:
+                last_error = "Neplatný formát požadavku nebo odpovědi."
+
             if retry and attempt < max_retries - 1:
                 time.sleep(1)
                 if transport_failed and not self._is_server_tcp_reachable(timeout_sec=2.0):
                     self._network_unreachable = True
                     break
-            
         if self._network_unreachable:
             raise UncertainRequestError(f"Chyba komunikace s API (server je nedostupný): {last_error}")
-        raise UncertainRequestError(f"Chyba komunikace s API: {max_retries} pokusů selhalo. Poslední chyba: {last_error}")
+        raise UncertainRequestError(f"Chyba komunikace s API (počet pokusů: {max_retries}). Poslední chyba: {last_error}")
