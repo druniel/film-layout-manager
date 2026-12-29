@@ -9,7 +9,7 @@ from app_log import setup_logging
 
 class CustomSplashScreen(QSplashScreen):
     def __init__(self, image_path):
-        pixmap = QPixmap(image_path)
+        pixmap = QPixmap(image_path) # qsplashscreen očekává objekt pixmap, ten načte obrázek ze zadané složky, vrátí samotný objekt obrázku a jako bonus i rozměry
         super().__init__(pixmap)
         self.progress = QProgressBar(self)
         self.progress.setTextVisible(False)
@@ -20,33 +20,37 @@ class CustomSplashScreen(QSplashScreen):
         
     def update_progress(self, value):
         self.progress.setValue(value)
-        QApplication.processEvents()
+        QApplication.processEvents() # okamžitě vyřídí událost překreslení progress baru
 
 def main():
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(get_resource_path("img/filmana-layout-dark-tile.ico")))
     lock_path = APP_DIR / "filmana.lock"
+    
     try:
         APP_DIR.mkdir(parents=True, exist_ok=True)
-    except  OSError as e:
+    except OSError as e:
         QMessageBox.critical(None, "Chyba zámku aplikace", f"Nepodařilo se připravit složku pro soubor zámku:\n{lock_path}\n\nPříčina: {e}")
         sys.exit()
-    instance_lock = QLockFile(str(lock_path))
-    instance_lock.setStaleLockTime(0)
+        
+    instance_lock = QLockFile(str(lock_path)) # vytvoří objekt zámku aplikace
+    instance_lock.setStaleLockTime(0) # vypne automatické uvolnění po pár sekundách, takže aplikace zůstane zamknutá po celou dobu běhu
     
-    if not instance_lock.tryLock(100):
+    if not instance_lock.tryLock(100): # pokusí se aplikaci zamknout tím, že si do souboru zapíše údaje o běžícím procesu a dává 100 milisekund času na pokusy o zamčení než vrátí false
         lock_err = instance_lock.error()
         
         if lock_err == QLockFile.LockError.LockFailedError:
-            QMessageBox.warning(None, "Aplikace již běží", "Filmana GRF je již spuštěn v jiném okně.\n" "Pro bezpečnost přenosů do CMS lze mít současně otevřenou jen jednu instanci aplikace.")
-            sys.exit(0)
+            QMessageBox.warning(None, "Aplikace již běží", "Filmana GRF je již spuštěn v jiném okně.\n" "Lze mít současně otevřenou jen jednu instanci aplikace.")
+            sys.exit(0) # 0 znamená chtěné ukončení, exit vrací 0 i defaultně
         if lock_err == QLockFile.LockError.PermissionError:
             cause = "Nedostatečná oprávnění k zápisu souboru zámku."
         else:
             cause = f"Chyba souborového systému při vytváření souboru zámku (kód: {lock_err})."
         QMessageBox.critical(None, "Chyba zámku aplikace", f"Nepodařilo se vytvořit soubor zámku aplikace:\n{lock_path}\n\nPříčina: {cause}")
         sys.exit()
+        
     setup_logging(CURRENT_APP_VERSION)
+    
     try:
         splash = CustomSplashScreen(get_resource_path("img/splash_400.png"))
         splash.show()
@@ -59,8 +63,8 @@ def main():
         window = MainWindow()
         splash.update_progress(100)
         window.showMaximized()
-        splash.finish(window)
-        exit_code = app.exec()
+        splash.finish(window) # zajistí plynulé navázání splashe a mainwindow
+        exit_code = app.exec() # spouští hlavní smyčku programu, která běží až do zavření
     finally:
         instance_lock.unlock()
         
