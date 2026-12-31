@@ -3,7 +3,7 @@ import math
 from decimal import Decimal, InvalidOperation
 import data_types as dt
 
-def _is_empty_cell(val) -> bool: # náhrada za pd.isna()
+def _is_empty_cell(val) -> bool: # náhrada za pd.isna(), prostě checkuje, jestli je buňka v excelu prázdná
     if val is None or val == "" or (isinstance(val, float) and math.isnan(val)):
         return True
     return False
@@ -26,18 +26,18 @@ def _parse_exact_int(val) -> int | None: # náhrada za pd.to_numeric, převádí
             return None
         try:
             return int(text)
-        except ValueError:
-            if len(text) > 100: return None
+        except ValueError: # výjimka se vyhodí i u čísel jako 125.0 nebo 1e5 (číslo s exponentem)
+            if len(text) > 100: return None # číslo v tabulce takovou délku nemůže mít, takže je jasný, že to nemá cenu pokračovat
             try:
-                dec = Decimal(text)
+                dec = Decimal(text) # decimal číslo nijak nemění, drží ho přesný, narozdíl od float, který zaokrouhluje, pokud tam číslo není, padne výjimka a none
             except InvalidOperation:
                 return None
-            _, digits, exp = dec.as_tuple()
-            if not dec.is_finite() or not isinstance(exp, int) or len(digits) + exp > 50:
+            _, digits, exp = dec.as_tuple() # rozloží decimal na znaménko, číslo, exponent - posun desetinné čárky
+            if not dec.is_finite() or not isinstance(exp, int) or len(digits) + exp > 50: # ochrana proti nekonečnu a zahlcení paměti nesmyslným obrovským číslem
                 return None
-            if dec != int(dec): return None
+            if dec != int(dec): return None # kontrola, jestli čísla za desetinnou čárkou jsou nula, nebo něco jiného; musí být 0 aby to prošlo
             return int(dec)
-    else:
+    else: # pokud je v buňce jakýkoliv jiný datový typ
         return None
 
 def get_movie_categories(row_values: tuple, cat_indices: list[tuple[str, int]], excel_row, display_title, ignored_films) -> tuple[str, ...] | None:
@@ -108,6 +108,7 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
     valid_films = []
     seen_ids = set()
     seen_titles_by_region: dict[str, set[str]] = {"cz": set(), "sk": set()}
+    
     import openpyxl
     try:
         wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
@@ -118,7 +119,7 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
         ws = wb.active
         if ws is None: raise ValueError("Vybraný soubor neobsahuje žádný aktivní list.")
         rows_iter = ws.iter_rows(values_only=True)
-        col_indices, categories = parse_headers(next(rows_iter, None))
+        col_indices, categories = parse_headers(next(rows_iter, None)) # z iterátoru rows_iter vytáhne první řádek s hlavičkou a pokud tam případně nic není, pošle do parse_headers None 
         id_idx = col_indices["ID"]
         film_idx = col_indices["Film"]
         prio_idx = col_indices["Priorita"]
@@ -138,8 +139,8 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
         
             raw_title = str(raw_title_val).strip()
             title_cf = raw_title.casefold() #casefold je agresivnější varianta lower(), prostě převede znaky na lowercase
-        
             film_id = _parse_exact_int(raw_id_val)
+            
             if film_id is None or film_id <= 0:
                 ignored_films.append(f"Řádek {excel_row}: '{raw_title}' - ID musí být platné kladné celé číslo.")
                 continue
@@ -169,8 +170,10 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
                 continue
         
             seen_ids.add(film_id)
+            
             for reg in film_region:
                 seen_titles_by_region[reg].add(title_cf)
+                
             new_film = dt.Film(id = film_id, title = raw_title, priority = priority, categories = film_cats, region = film_region)
             valid_films.append(new_film)
     finally:
@@ -180,7 +183,7 @@ def load_database(file_path: str) -> tuple[list[dt.Film], list[dt.CategoryRule],
         raise ValueError("Databáze neobsahuje žádný platný film k zařazení.")
     
     random.shuffle(valid_films)
-    category_rules = [dt.CategoryRule(name = cat, capacity = dt.CAPACITY_EXCEPTIONS.get(cat, dt.MAX_ROWS)) for cat in categories]
+    category_rules = [dt.CategoryRule(name=cat, capacity=dt.CAPACITY_EXCEPTIONS.get(cat, dt.MAX_ROWS)) for cat in categories]
     
     for rule in category_rules:
         if not 0 <= rule.capacity <= dt.MAX_ROWS:

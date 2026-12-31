@@ -17,7 +17,7 @@ from PySide6.QtCore import QThread, Signal
 from app_log import log
 from utils import normalize_url
 from recovery_store import clean_persisted_state, save_recovery_file_atomic, is_same_recovery_owner, is_valid_recovery_data, has_nested_recovery_backup, select_confirmed_backup
-from api_exceptions import TokenExpiredError, UncertainRequestError, DeterministicHttpError, _PutAlreadyApplied
+from api_exceptions import TokenExpiredError, UncertainRequestError, DeterministicHttpError, PutAlreadyApplied
 
 # Kódy používané pro homepage a sekce. Neznámá odpověď zůstane jen pod HTTP statusem.
 _CMS_CAUSES = frozenset({"UNKNOWN", "INTERNAL_ERROR", "UNAUTHORIZED", "VALIDATION", "NOT_ENOUGH_PERMISSIONS", "NOT_IMPLEMENTED", "CONFLICT", "STATE_INVALID", "UNSUPPORTED_CONTENT_TYPE", "HOMEPAGE_DOES_NOT_EXIST", "HOMEPAGE_HAS_ALREADY_DRAFT", "HOMEPAGE_IS_DRAFT", "HOMEPAGE_INVALID_PUBLICATION", "SECTION_DOES_NOT_EXIST", "SECTION_IMMUTABLE", "SECTION_CONTENT_MISMATCH", "COUNTRY_DOES_NOT_EXIST", "COUNTRY_NOT_ALLOWED", "GENRE_DOES_NOT_EXIST", "PLAY_DOES_NOT_EXIST", "NO_TRANSLATIONS_PROVIDED", "LENGTH_OUT_OF_BOUNDS", "INVALID_INTERVAL"})
@@ -260,7 +260,7 @@ class ApiHttpWorker(QThread):
             if attempt > 0 and callable(before_retry):
                 try:
                     before_retry()
-                except _PutAlreadyApplied:
+                except PutAlreadyApplied:
                     return {}
             try:
                 requester = self._session if self._session is not None else requests

@@ -11,5 +11,5 @@ class UncertainRequestError(Exception):
 class DeterministicHttpError(Exception):
     pass
 
-class _PutAlreadyApplied(Exception):
+class PutAlreadyApplied(Exception):
     pass

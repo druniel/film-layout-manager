@@ -8,7 +8,7 @@ MIN_PRIORITY = 1
 MAX_PRIORITY = 4
 CAPACITY_EXCEPTIONS = {"Plná velikost 1": 1, "Plná velikost 2": 1, "Plná velikost 3": 1, "Náš výběr": 5}
 
-@dataclass(frozen=True, slots=True) #díky dekorátoru není třeba psát __init__ protože si to python vytvoří sám na pozadí, frozen zaručuje, že objekt po vytvoření nelze nijak měnit; pevný slot v paměti místo dynamického dict
+@dataclass(frozen=True, slots=True) #díky dekorátoru není třeba psát __init__ protože si to python vytvoří sám na pozadí, frozen zaručuje, že objekt po vytvoření nelze nijak měnit; pevný slot v paměti místo dynamického dict, slots vytvoří čistě čtecí lehký objekt a šetří tím ram
 class Film:
     id: int
     title: str
@@ -24,7 +24,7 @@ class CategoryRule:
 @dataclass(slots=True)
 class LayoutResult:
     result_table: list[list[str]] #výsledná tabulka pro zobrazení v gui
-    id_table: list[list[int | None]] #v podstatě stejná tabulka, ale jen pro vnitřní logiku a obsahuje pouze id filmů
+    id_table: list[list[int | None]] #stejná tabulka, ale jen pro vnitřní logiku a obsahuje pouze id filmů
     category_counts: dict[str, int] #kolik filmů je v jaké kategorii
     used_films: set[int] #použité id filmů, tzn. jestli už film byl zařazen
     unassigned_films: list[tuple[Film, str]] = field(default_factory=list) #nepřiřazené filmy a důvod proč; field se stará o to, aby se při každém vytvoření nového objektu vytvořil nový prázdný seznam s novou adresou v paměti

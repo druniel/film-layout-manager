@@ -9,7 +9,7 @@ class FilmTableModel(QAbstractTableModel): # PŘEKLADATEL propojující surová 
         super().__init__()
         self._data = data
         self._headers = [str(h).replace(" ", "\n") for h in headers] # zalomení názvů katergorií na nové řádky jen jednou při vytvoření tabulky
-        self.search_matrix = [[strip_accents(str(cell).lower()) if cell else "" for cell in row] for row in data]
+        self.search_matrix = [[strip_accents(str(cell).lower()) if cell else "" for cell in row] for row in data] # vytvoření tabulky pro účely vyhledávání, větší rychlost než volání x funcí při každým stisku klávesy
         
     def rowCount(self, parent = None):
         if parent and parent.isValid():

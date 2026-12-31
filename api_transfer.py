@@ -3,7 +3,7 @@ import json
 import requests
 from typing import Any, NoReturn
 from recovery_store import clean_persisted_state, is_valid_recovery_data, has_nested_recovery_backup
-from api_exceptions import TokenExpiredError, UncertainRequestError, DeterministicHttpError, _PutAlreadyApplied
+from api_exceptions import TokenExpiredError, UncertainRequestError, DeterministicHttpError, PutAlreadyApplied
 from api_http import TransferCancelledError
 from api_validation import ApiValidationWorker
 import data_types as dt
@@ -42,7 +42,7 @@ class ApiTransferWorker(ApiValidationWorker):
     def _verify_before_put_retry( self, country_id: int, cat_name: str, section_id: int, expected_snap: dict[str, Any], template_sec: dict[str, Any] | None, ) -> None:
         fresh_snap = self._fetch_fresh_section_snap(country_id, cat_name, section_id, template_sec, retry=True)
         if self._is_own_applied_put(cat_name, expected_snap, fresh_snap, template_sec):
-            raise _PutAlreadyApplied()
+            raise PutAlreadyApplied()
         self._assert_no_section_conflict(cat_name, section_id, expected_snap, fresh_snap, template_sec)
 
     def _reconcile_uncertain_put( self, country_id: int, cat_name: str, section_id: int, expected_snap: dict[str, Any], template_sec: dict[str, Any] | None, ) -> bool:
